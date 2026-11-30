@@ -1,0 +1,7 @@
+.venv/
+__pycache__/
+.claude/
+.streamlit/secrets.toml
+latest_signals.csv
+backtest_observations.csv
+private/

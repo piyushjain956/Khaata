@@ -1,0 +1,4 @@
+Symbol,Qty,Buy Price,Buy Date,Stop,Note
+RELIANCE,10,1250,2025-06-12,1150,example holding
+TCS,5,3400,2026-02-01,,example holding (stop left blank = 2x ATR stop)
+HAL,,,,,example watchlist row (no Qty)

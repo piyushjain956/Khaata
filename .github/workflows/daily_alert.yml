@@ -1,44 +1,56 @@
-
-name: Daily Telegram Alerts
+name: Nightly data pipeline + Telegram report
 
 on:
   schedule:
-    - cron: '15 10 * * *'
+    # 20:15 IST, Mon–Fri: after NSE publishes the bhavcopy and FII/DII figures.
+    - cron: '45 14 * * 1-5'
   workflow_dispatch:
+    inputs:
+      force_alert:
+        description: "Send the Telegram report even if today is not an alert day"
+        type: boolean
+        default: false
 
 permissions:
   contents: write
 
-jobs:
-  run-alerts:
-    runs-on: ubuntu-latest
+concurrency:
+  group: khaata-pipeline
+  cancel-in-progress: false
 
+jobs:
+  pipeline:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
     steps:
       - name: Checkout code
-        uses: actions/checkout@v3
+        uses: actions/checkout@v4
 
       - name: Set up Python
-        uses: actions/setup-python@v4
+        uses: actions/setup-python@v5
         with:
-          python-version: '3.10'
+          python-version: '3.12'
+          cache: pip
 
       - name: Install dependencies
         run: pip install -r requirements.txt
 
-      - name: Run alerts script
+      - name: Run data pipeline
+        run: python pipeline.py
+
+      - name: Send Telegram report
         env:
           TG_TOKEN: ${{ secrets.TG_TOKEN }}
           TG_CHAT_ID: ${{ secrets.TG_CHAT_ID }}
+          PORTFOLIO_CSV: ${{ secrets.PORTFOLIO_CSV }}
+          FORCE_ALERT: ${{ github.event.inputs.force_alert == 'true' && '1' || '0' }}
         run: python alerts.py
 
-      - name: Update dashboard scan timestamp
-        run: |
-          python -c "import json; from datetime import datetime; from zoneinfo import ZoneInfo; open('scan_status.json','w').write(json.dumps({'last_scan':datetime.now(ZoneInfo('Asia/Kolkata')).strftime('%d %b %Y, %I:%M %p IST')}))"
-
-      - name: Publish scan timestamp
+      - name: Commit data
         run: |
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git add scan_status.json
-          git diff --cached --quiet || git commit -m "Update scanner timestamp"
+          git add data/
+          git diff --cached --quiet || git commit -m "Data update $(date -u +'%Y-%m-%d')"
+          git pull --rebase --autostash
           git push

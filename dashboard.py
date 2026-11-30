@@ -1,780 +1,1104 @@
-import streamlit as st
-import pandas as pd
-import numpy as np
-import yfinance as yf
-import plotly.graph_objects as go
-import plotly.express as px
-import requests
-import io
-import ta
-import time
+"""Khaata — India market dashboard (macro + micro).
+
+All heavy lifting happens in pipeline.py, which writes CSVs into data/.
+This app only reads those files, so it opens instantly and does not depend on
+NSE accepting requests from Streamlit Cloud. A few on-demand charts (single
+stock candles, portfolio risk check) fetch from Yahoo and are cached.
+"""
+from __future__ import annotations
+
+import json
 import math
 from datetime import datetime
+from pathlib import Path
 
-st.set_page_config(page_title="Market Master Scanner", layout="wide")
-st.title("📈 Ultimate Market & Sector Scanner")
+import numpy as np
+import pandas as pd
+import plotly.express as px
+import plotly.graph_objects as go
+import requests
+import streamlit as st
+import yfinance as yf
+from plotly.subplots import make_subplots
 
-PERIODS = {"1M": 21, "3M": 63, "6M": 126, "1Y": 252, "3Y": 756, "5Y": 1260}
+import scanner_core as sc
+from market_config import BROAD_INDICES, GLOBAL_MARKETS, SECTOR_INDICES
+from themes import THEME_LABELS, THEME_REGISTRY
 
-METALS = {
-    "Gold": "GC=F",
-    "Silver": "SI=F",
-    "Copper": "HG=F",
-    "Platinum": "PL=F",
-    "Palladium": "PA=F"
-}
+st.set_page_config(page_title="Khaata Market Dashboard", layout="wide", page_icon="📈")
+DATA = Path(__file__).resolve().parent / "data"
+RET_COLS = ["1W %", "1M %", "3M %", "6M %", "1Y %", "3Y %", "5Y %"]
 
-# ==========================================
-# HELPERS FOR PORTFOLIO BUILDER
-# ==========================================
-def calc_max_drawdown(series):
-    cum_ret = (1 + series).cumprod()
-    peak = cum_ret.cummax()
-    return ((cum_ret - peak) / peak).min()
 
+# ==========================================================================
+# Data loading (cache invalidates when the file changes)
+# ==========================================================================
+def _mtime(name: str) -> float:
+    p = DATA / name
+    return p.stat().st_mtime if p.exists() else 0.0
+
+
+@st.cache_data(show_spinner=False)
+def _read_csv(name: str, mtime: float, **kw) -> pd.DataFrame:
+    p = DATA / name
+    if not p.exists():
+        return pd.DataFrame()
+    return pd.read_csv(p, **kw)
+
+
+def load(name: str, **kw) -> pd.DataFrame:
+    return _read_csv(name, _mtime(name), **kw)
+
+
+def load_ts(name: str) -> pd.DataFrame:
+    df = load(name)
+    if df.empty:
+        return df
+    df = df.copy()
+    df["Date"] = pd.to_datetime(df["Date"])
+    return df.set_index("Date").sort_index()
+
+
+@st.cache_data(ttl=3600, show_spinner=False)
+def fetch_ohlc(ticker: str, period: str = "2y") -> pd.DataFrame:
+    d = yf.download(ticker, period=period, interval="1d", progress=False, auto_adjust=True, threads=False)
+    if isinstance(d.columns, pd.MultiIndex):
+        d.columns = d.columns.get_level_values(0)
+    return d.dropna(subset=["Close"])
+
+
+def load_meta() -> dict:
+    p = DATA / "meta.json"
+    return json.loads(p.read_text()) if p.exists() else {}
+
+
+def fmt(v, d=1, suffix="", sign=False):
+    try:
+        if v is None or pd.isna(v):
+            return "—"
+        return f"{float(v):{'+' if sign else ''},.{d}f}{suffix}"
+    except (TypeError, ValueError):
+        return "—"
+
+
+def last_valid(s: pd.Series):
+    s = s.dropna()
+    return (s.iloc[-1], s.index[-1]) if len(s) else (np.nan, None)
+
+
+def pct_change_n(s: pd.Series, n: int) -> float:
+    s = s.dropna()
+    if len(s) <= n or s.iloc[-(n + 1)] == 0:
+        return np.nan
+    return (s.iloc[-1] / s.iloc[-(n + 1)] - 1) * 100
+
+
+def stale_note(date, max_days: int) -> str:
+    if date is None:
+        return "no data"
+    age = (pd.Timestamp.now().normalize() - pd.Timestamp(date)).days
+    label = pd.Timestamp(date).strftime("%d %b %Y")
+    return f"as of {label}" + (f" ⚠️ {age}d old" if age > max_days else "")
+
+
+# ==========================================================================
+# Telegram (owner only)
+# ==========================================================================
+def send_telegram(message: str) -> tuple[bool, str]:
+    token, chat = _secret("TG_TOKEN"), _secret("TG_CHAT_ID")
+    if not token or not chat:
+        return False, "Add TG_TOKEN and TG_CHAT_ID in Streamlit secrets."
+    chunks, cur = [], ""
+    for line in message.split("\n"):
+        if len(cur) + len(line) + 1 > 3900:
+            chunks.append(cur)
+            cur = ""
+        cur += line + "\n"
+    if cur.strip():
+        chunks.append(cur)
+    try:
+        for c in chunks:
+            r = requests.post(f"https://api.telegram.org/bot{token}/sendMessage",
+                              json={"chat_id": chat, "text": c, "parse_mode": "HTML"}, timeout=15).json()
+            if not r.get("ok"):
+                return False, r.get("description", "Telegram error")
+        return True, "Sent."
+    except Exception as e:  # noqa: BLE001
+        return False, str(e)
+
+
+def _secret(key: str) -> str:
+    try:
+        return st.secrets.get(key, "")
+    except Exception:  # noqa: BLE001  (no secrets file locally)
+        return ""
+
+
+st.sidebar.header("🔐 Owner controls")
+admin_pw = _secret("ADMIN_PASSWORD")
+entered = st.sidebar.text_input("Owner password", type="password",
+                                help="Set ADMIN_PASSWORD in Streamlit secrets. Telegram buttons only work after unlocking.")
+IS_OWNER = bool(admin_pw) and entered == admin_pw
+if not admin_pw:
+    st.sidebar.caption("Telegram sending is disabled until ADMIN_PASSWORD is set in secrets.")
+elif IS_OWNER:
+    st.sidebar.success("Unlocked")
+
+
+def telegram_button(label: str, message_fn, key: str):
+    if st.button(label, key=key, disabled=not IS_OWNER,
+                 help=None if IS_OWNER else "Unlock with the owner password in the sidebar"):
+        ok, msg = send_telegram(message_fn())
+        (st.success if ok else st.error)(msg)
+
+
+# ==========================================================================
+# Header
+# ==========================================================================
+st.title("📈 Khaata — India Market Dashboard")
+meta = load_meta()
+scan = load("scan.csv")
+idx = load_ts("indices.csv")
+
+if scan.empty or idx.empty:
+    st.error("No data yet. Run `python pipeline.py` (or the GitHub Action) to build data/.")
+    st.stop()
+
+hdr = st.columns([2, 1, 1, 1, 1])
+hdr[0].markdown(f"**Data updated:** {meta.get('last_run', '—')}  \n**Last NSE session:** {meta.get('last_session', '—')}")
+if meta.get("last_session"):
+    age = (pd.Timestamp.now().normalize() - pd.Timestamp(meta["last_session"])).days
+    if age > 4:
+        hdr[0].warning(f"Data is {age} days old — check the GitHub Action.")
+n500 = scan[scan["In Nifty 500"]]
+hdr[1].metric("Stocks scanned", f"{len(n500)} / 500")
+hdr[2].metric("Above 200DMA", f"{(n500['Above 200DMA'] == True).mean() * 100:.0f}%")  # noqa: E712
+hdr[3].metric("Above 50DMA", f"{n500['Above 50DMA'].mean() * 100:.0f}%")
+hdr[4].metric("Volume spikes (≥2x)", int((n500["Volume Ratio"] >= 2).sum()))
+
+with st.expander("Data source status"):
+    st.json(meta.get("status", {}))
+
+changelog = Path(__file__).resolve().parent / "CHANGELOG.md"
+if changelog.exists():
+    with st.expander("🆕 What's in Khaata (changelog)"):
+        st.markdown(changelog.read_text(encoding="utf-8"))
+
+(tab_my, tab_macro, tab_pulse, tab_sec, tab_scan, tab_sig, tab_res, tab_stock, tab_pf, tab_theme, tab_cmd,
+ tab_ev) = st.tabs(["⭐ My Stocks", "🌏 Macro", "📊 Market Pulse", "🔄 Sectors", "🔎 Scanner", "📈 Signals",
+                    "📑 Results", "🔍 Stock", "🧮 Portfolio Builder", "🔥 Themes", "🥇 Commodities",
+                    "📅 Events & Deals"])
+tabs = [tab_macro, tab_pulse, tab_sec, tab_scan, tab_sig, tab_stock, tab_pf, tab_theme, tab_cmd, tab_ev]
+results_df = load("results.csv")
+
+
+# ==========================================================================
+# MY STOCKS (holdings + watchlist, private)
+# ==========================================================================
+@st.cache_data(ttl=3600, show_spinner=False)
+def _scan_missing_cached(symbols: tuple, bench_key: str) -> pd.DataFrame:
+    from portfolio_io import _scan_missing
+    bench = idx["Nifty 50"].dropna() if "Nifty 50" in idx else None
+    return _scan_missing(list(symbols), bench)
+
+
+with tab_my:
+    from portfolio_io import enrich, holding_alerts, load_portfolio, parse_portfolio
+
+    port, source = load_portfolio(_secret("PORTFOLIO_CSV"))
+    up = st.file_uploader("Upload portfolio CSV (used for this session only, never saved)", type="csv",
+                          help="Columns: Symbol, Qty, Buy Price, Buy Date, Stop, Note. Leave Qty blank for watchlist rows.")
+    if up is not None:
+        port, source = parse_portfolio(up.getvalue().decode("utf-8")), "uploaded file (this session only)"
+    if port.empty:
+        st.info("No holdings configured yet. Add them in **one** of these private places (the GitHub repo is "
+                "public, so never commit them):\n\n"
+                "- **On your PC:** `private/portfolio.csv` (git-ignored)\n"
+                "- **Hosted app:** Streamlit secret `PORTFOLIO_CSV` (paste the CSV text)\n"
+                "- **Telegram alerts:** GitHub secret `PORTFOLIO_CSV`\n"
+                "- Or upload a CSV above.\n\nSee `portfolio.example.csv` for the format.")
+    else:
+        hidden = source.startswith("Streamlit") and not IS_OWNER
+        if hidden:
+            st.warning("Holdings are hidden until you unlock with the owner password (sidebar).")
+            port = port.iloc[0:0]
+        st.caption(f"Source: {source}")
+    if not port.empty:
+        bench = idx["Nifty 50"].dropna() if "Nifty 50" in idx else None
+        with st.spinner("Matching your stocks…"):
+            my = enrich(port, scan, results_df, bench, load("deals.csv"), load("board_meetings.csv"),
+                        scan_missing_fn=lambda syms, b: _scan_missing_cached(tuple(syms), str(len(idx))))
+        held = my[my["Holding"]]
+        if not held.empty:
+            cost, value = held["Cost"].sum(), held["Value"].sum()
+            day = held["Day P&L"].sum()
+            k = st.columns(5)
+            k[0].metric("Portfolio value", f"₹{value:,.0f}")
+            k[1].metric("Invested", f"₹{cost:,.0f}")
+            k[2].metric("Total P&L", f"₹{value - cost:,.0f}", f"{(value / cost - 1) * 100:+.1f}%" if cost else None)
+            k[3].metric("Today", f"₹{day:,.0f}", f"{day / (value - day) * 100:+.2f}%" if value else None)
+            n1d = idx["Nifty 50"].pct_change().iloc[-1] * 100 if "Nifty 50" in idx else np.nan
+            k[4].metric("Nifty 50 today", fmt(n1d, 2, "%", sign=True))
+
+        alerts_df = holding_alerts(my)
+        st.markdown("### 🔔 Alerts today")
+        if alerts_df.empty:
+            st.success("Nothing unusual on your stocks today.")
+        else:
+            st.dataframe(alerts_df, hide_index=True, width="stretch")
+
+        if not held.empty:
+            st.markdown("### Holdings")
+            hc = ["Symbol", "Industry", "Qty", "Buy Price", "Price", "1D %", "Value", "Weight %", "P&L", "P&L %",
+                  "Nifty Since Buy %", "vs Nifty pp", "Stop Used", "Signal", "RSI", "Above 200DMA",
+                  "Next Result", "EPS YoY %", "Last Surprise %", "Note"]
+            st.dataframe(held[[c for c in hc if c in held]].sort_values("Value", ascending=False).round(2),
+                         hide_index=True, width="stretch")
+            c1, c2 = st.columns(2)
+            c1.plotly_chart(px.pie(held, values="Value", names="Symbol", hole=0.45, title="By stock", height=360),
+                            width="stretch")
+            sec = held.groupby("Industry", as_index=False)["Value"].sum()
+            c2.plotly_chart(px.pie(sec, values="Value", names="Industry", hole=0.45, title="By industry", height=360),
+                            width="stretch")
+            big = sec[sec["Value"] / sec["Value"].sum() > 0.35]
+            if not big.empty:
+                st.warning("Concentration: " + ", ".join(f"{r.Industry} is {r.Value / sec['Value'].sum():.0%}"
+                                                         for r in big.itertuples()) + " of your portfolio.")
+
+            st.markdown("### Your portfolio vs Nifty 50 (current holdings, held since their buy dates)")
+            if held["Buy Date"].notna().any() and bench is not None:
+                start = held["Buy Date"].min()
+                closes = pd.DataFrame({s_: fetch_ohlc(sc.yahoo_symbol(s_), "5y")["Close"] for s_ in held["Symbol"]})
+                closes.index = pd.to_datetime(closes.index).tz_localize(None).normalize()
+                closes = closes[closes.index >= start].ffill()
+                val = pd.Series(0.0, index=closes.index)
+                for _, r_ in held.iterrows():
+                    if r_["Symbol"] in closes:
+                        bd = r_["Buy Date"] if pd.notna(r_["Buy Date"]) else start
+                        # Before the buy date the money counts at cost (flat).
+                        val += closes[r_["Symbol"]].where(closes.index >= bd, r_["Buy Price"]) * r_["Qty"]
+                n = bench[bench.index >= start]
+                comp = pd.DataFrame({"My stocks": val / val.iloc[0] * 100, "Nifty 50": n / n.iloc[0] * 100}).dropna()
+                st.plotly_chart(px.line(comp, height=360), width="stretch")
+                st.caption("Rebased to 100 at your earliest buy date. Stocks bought later count at cost until their buy date. "
+                           "Sold positions are not included.")
+            else:
+                st.caption("Add a Buy Date to your holdings to compare against Nifty over time.")
+
+        wl = my[~my["Holding"]]
+        if not wl.empty:
+            st.markdown("### 👀 Watchlist")
+            wc = ["Symbol", "Industry", "Price", "1D %", "1M %", "1Y %", "From 52W High %", "Signal", "RSI",
+                  "Above 200DMA", "PE", "Next Result", "EPS YoY %", "Note"]
+            st.dataframe(wl[[c for c in wc if c in wl]].round(2), hide_index=True, width="stretch")
+
+        def my_msg():
+            lines = ["<b>⭐ My stocks</b>"]
+            if not held.empty:
+                lines.append(f"Value ₹{held['Value'].sum():,.0f} · P&L ₹{held['P&L'].sum():,.0f} · today ₹{held['Day P&L'].sum():,.0f}")
+            lines += [f"{a.Priority} {a.Symbol}: {a.Alert}" for a in alerts_df.itertuples()] or ["No alerts."]
+            return "\n".join(lines)
+        telegram_button("📤 Send my alerts to Telegram", my_msg, "tg_my")
+
+
+# ==========================================================================
+# RESULTS
+# ==========================================================================
+with tab_res:
+    st.subheader("📑 Quarterly results")
+    if results_df.empty:
+        st.info("No results data yet — the pipeline builds it weekly (and daily for companies that just reported).")
+    else:
+        r = results_df.merge(scan[["Symbol", "Company", "Industry", "Price", "1D %", "1M %", "In Nifty 500"]],
+                             on="Symbol", how="left")
+        r = r[r["In Nifty 500"] == True]  # noqa: E712
+        today = pd.Timestamp.now().normalize()
+        board = load("board_meetings.csv")
+        if not board.empty:
+            b = board[board["Purpose"].str.contains("Result", case=False, na=False)]
+            b = b[b["Date"] >= str(today.date())].sort_values("Date").drop_duplicates("Symbol").set_index("Symbol")["Date"]
+            r["Next Result"] = r["Symbol"].map(b).fillna(r["Next Result"])
+        r["Next dt"] = pd.to_datetime(r["Next Result"], errors="coerce")
+        r["Last dt"] = pd.to_datetime(r["Last Result"], errors="coerce")
+
+        if "P&L Stale" in r:
+            stale = r["P&L Stale"] == True  # noqa: E712
+            r.loc[stale, ["Revenue YoY %", "Revenue QoQ %", "Profit YoY %", "Profit QoQ %", "Op Margin Chg pp"]] = np.nan
+        season = r[(r["Last dt"] >= today - pd.Timedelta(days=60))]
+        k = st.columns(6)
+        k[0].metric("Reported in last 60 days", len(season))
+        k[1].metric("EPS beat estimates", f"{(season['Last Surprise %'] > 0).mean() * 100:.0f}%" if len(season) else "—")
+        k[2].metric("Median profit growth YoY", fmt(season["Profit YoY %"].median(), 1, "%"))
+        k[3].metric("Median revenue growth YoY", fmt(season["Revenue YoY %"].median(), 1, "%"))
+        k[4].metric("Median EPS growth YoY", fmt(season["EPS YoY %"].median(), 1, "%") if "EPS YoY %" in season else "—")
+        k[5].metric("Reporting next 14 days", int(((r["Next dt"] >= today) & (r["Next dt"] <= today + pd.Timedelta(days=14))).sum()))
+        st.caption("Yahoo Finance consolidated figures. Revenue/profit YoY is blank when Yahoo lacks the same quarter "
+                   "last year or its P&L for a company is out of date (common for banks); EPS YoY uses reported EPS and "
+                   "covers almost every stock. "
+                   "Next-result dates come from NSE board-meeting notices when available, otherwise Yahoo's estimate.")
+
+        st.markdown("### 📅 Upcoming results")
+        days = st.slider("Next N days", 7, 90, 30, key="res_days")
+        upc = r[(r["Next dt"] >= today) & (r["Next dt"] <= today + pd.Timedelta(days=days))].sort_values("Next dt")
+        st.dataframe(upc[["Next Result", "Symbol", "Company", "Industry", "Next EPS Est", "Beats (last 4)",
+                          "Avg Surprise % (last 4)", "Price", "1M %"]].round(2), hide_index=True, width="stretch")
+
+        st.markdown("### Latest results")
+        c1, c2 = st.columns(2)
+        sort_by = c1.selectbox("Sort by", ["Last Result", "EPS YoY %", "Profit YoY %", "Revenue YoY %", "Last Surprise %",
+                                            "Op Margin Chg pp"], key="res_sort")
+        only_recent = c2.checkbox("Only reported in last 30 days", value=False, key="res_recent")
+        lr = r.dropna(subset=["Last Result"])
+        if only_recent:
+            lr = lr[lr["Last dt"] >= today - pd.Timedelta(days=30)]
+        st.dataframe(lr.sort_values(sort_by, ascending=False)[[
+            "Last Result", "Symbol", "Company", "Industry", "Latest Quarter", "Revenue Cr", "Revenue YoY %",
+            "Revenue QoQ %", "Profit Cr", "Profit YoY %", "Profit QoQ %", "Op Margin %", "Op Margin Chg pp",
+            "Last EPS", "EPS YoY %", "Last EPS Est", "Last Surprise %", "Beats (last 4)", "1D %"]].round(2),
+            hide_index=True, width="stretch", height=480)
+
+        st.markdown("### Results by industry (latest quarter)")
+        ind = lr.groupby("Industry").agg(Stocks=("Symbol", "count"),
+                                         **{"Median EPS YoY %": ("EPS YoY %", "median"),
+                                            "Median profit YoY %": ("Profit YoY %", "median"),
+                                            "Median revenue YoY %": ("Revenue YoY %", "median"),
+                                            "Beat rate %": ("Last Surprise %", lambda s: (s.dropna() > 0).mean() * 100)}
+                                         ).round(1).reset_index().sort_values("Median EPS YoY %", ascending=False)
+        st.plotly_chart(px.bar(ind, x="Industry", y=["Median revenue YoY %", "Median EPS YoY %"], barmode="group",
+                               height=420), width="stretch")
+        st.dataframe(ind, hide_index=True, width="stretch")
+
+        filings = load("recent_filings.csv")
+        if not filings.empty:
+            with st.expander(f"Result filings on NSE in the last 5 days ({filings['Symbol'].nunique()} companies)"):
+                st.dataframe(filings, hide_index=True, width="stretch")
+
+
+# ==========================================================================
+# 1. MACRO
+# ==========================================================================
+with tabs[0]:
+    fred = load("macro_fred.csv")
+    mospi = load("macro_mospi.csv")
+    flows = load("flows.csv")
+
+    def fred_series(sid: str) -> pd.Series:
+        if fred.empty:
+            return pd.Series(dtype=float)
+        d = fred[fred["Series"] == sid]
+        return pd.Series(d["Value"].values, index=pd.to_datetime(d["Date"])).sort_index()
+
+    def mospi_series(label: str) -> pd.Series:
+        if mospi.empty:
+            return pd.Series(dtype=float)
+        d = mospi[mospi["Series"] == label]
+        return pd.Series(d["Value"].values, index=pd.to_datetime(d["Date"])).sort_index()
+
+    in10, us10, call = fred_series("INDIRLTLT01STM"), fred_series("DGS10"), fred_series("IRSTCI01INM156N")
+    cli, fedfunds = fred_series("INDLOLITOAASTSAM"), fred_series("FEDFUNDS")
+    cpi, iip = mospi_series("CPI inflation % (YoY, combined)"), mospi_series("IIP growth % (YoY, general)")
+    inr = idx.get("USD/INR", pd.Series(dtype=float))
+    gold_inr = (idx["Gold (USD/oz)"] * inr / 31.1035 * 10).dropna() if "Gold (USD/oz)" in idx else pd.Series(dtype=float)
+    brent_inr = (idx["Brent Crude"] * inr).dropna() if "Brent Crude" in idx else pd.Series(dtype=float)
+
+    st.subheader("India macro dashboard")
+    tiles = [
+        ("USD/INR", inr, 2, 7, True),
+        ("India VIX", idx.get("India VIX", pd.Series(dtype=float)), 2, 7, True),
+        ("Brent ($/bbl)", idx.get("Brent Crude", pd.Series(dtype=float)), 1, 7, True),
+        ("Gold (₹/10g)", gold_inr, 0, 7, True),
+        ("Dollar Index", idx.get("Dollar Index", pd.Series(dtype=float)), 2, 7, True),
+    ]
+    cols = st.columns(len(tiles))
+    for c, (name, s, d, mx, daily) in zip(cols, tiles):
+        v, dt = last_valid(s)
+        c.metric(name, fmt(v, d), fmt(pct_change_n(s, 21), 1, "% 1M", sign=True), delta_color="off")
+        c.caption(stale_note(dt, mx))
+
+    tiles2 = [
+        ("India 10Y G-sec", in10, "%", 60), ("US 10Y", us10, "%", 10),
+        ("Call money rate", call, "%", 60), ("CPI inflation YoY", cpi, "%", 75),
+        ("IIP growth YoY", iip, "%", 90), ("OECD CLI India", cli, "", 90),
+    ]
+    cols = st.columns(len(tiles2))
+    for c, (name, s, suf, mx) in zip(cols, tiles2):
+        v, dt = last_valid(s)
+        prev = s.dropna().iloc[-2] if len(s.dropna()) > 1 else np.nan
+        c.metric(name, fmt(v, 2, suf), fmt(v - prev, 2, " vs prev", sign=True) if pd.notna(prev) else None,
+                 delta_color="off")
+        c.caption(stale_note(dt, mx))
+    st.caption("Sources: Yahoo Finance (markets), FRED/OECD (yields, call money, leading indicator), "
+               "MOSPI (CPI, IIP). ⚠️ marks a series that has not updated recently — MOSPI is moving CPI to a "
+               "new 2024 base, so the old series may stop updating.")
+
+    # --- Auto-generated market drivers (replaces the old static list) ---
+    st.markdown("### 🚨 What is driving the market now")
+    drivers = []
+    if not flows.empty:
+        f = flows.copy()
+        f["Date"] = pd.to_datetime(f["Date"])
+        fii = f[f["Category"] == "FII"].sort_values("Date").tail(5)
+        dii = f[f["Category"] == "DII"].sort_values("Date").tail(5)
+        fsum, dsum = fii["Net Cr"].sum(), dii["Net Cr"].sum()
+        drivers.append(("FII flows", f"Net ₹{fsum:,.0f} Cr over last {len(fii)} recorded sessions; DII ₹{dsum:,.0f} Cr",
+                        "🟢 Supportive" if fsum > 0 else "🔴 Selling pressure"))
+    v, _ = last_valid(idx.get("India VIX", pd.Series(dtype=float)))
+    if pd.notna(v):
+        drivers.append(("Volatility (India VIX)", f"{v:.1f}",
+                        "🟢 Calm" if v < 14 else "⚪ Normal" if v < 20 else "🔴 Fearful"))
+    ch = pct_change_n(inr, 21)
+    if pd.notna(ch):
+        drivers.append(("Rupee", f"USD/INR {ch:+.1f}% in 1M",
+                        "🔴 Rupee weakening" if ch > 1 else "🟢 Rupee firming" if ch < -1 else "⚪ Stable"))
+    ch = pct_change_n(idx.get("Brent Crude", pd.Series(dtype=float)), 21)
+    if pd.notna(ch):
+        drivers.append(("Crude oil", f"Brent {ch:+.1f}% in 1M",
+                        "🔴 Import-bill risk" if ch > 8 else "🟢 Tailwind" if ch < -8 else "⚪ Neutral"))
+    v10, _ = last_valid(in10)
+    vus, _ = last_valid(us10)
+    if pd.notna(v10) and pd.notna(vus):
+        spread = v10 - vus
+        drivers.append(("India–US yield gap", f"{spread:.2f} pp",
+                        "🔴 Thin — FPI debt outflow risk" if spread < 2.5 else "🟢 Comfortable"))
+    val = load("valuation.csv")
+    if not val.empty:
+        n50 = val[val["Index"] == "NIFTY 50"].sort_values("Date")
+        if len(n50):
+            pe = n50["PE"].iloc[-1]
+            ey = 100 / pe if pe else np.nan
+            gap = ey - v10 if pd.notna(v10) else np.nan
+            drivers.append(("Valuation", f"Nifty P/E {pe:.1f}, earnings yield {ey:.2f}% vs 10Y {fmt(v10, 2)}%",
+                            "🔴 Expensive vs bonds" if pd.notna(gap) and gap < -2.5 else "⚪ Fair"))
+    b = load_ts("breadth.csv")
+    if not b.empty:
+        p200 = b["pct_above_200dma"].iloc[-1]
+        drivers.append(("Breadth", f"{p200:.0f}% of Nifty 500 above 200DMA",
+                        "🟢 Broad uptrend" if p200 > 60 else "🔴 Narrow / weak" if p200 < 40 else "⚪ Mixed"))
+    st.dataframe(pd.DataFrame(drivers, columns=["Driver", "Reading", "Signal"]),
+                 hide_index=True, width="stretch")
+
+    c1, c2 = st.columns(2)
+    with c1:
+        fig = go.Figure()
+        for s, name in ((in10, "India 10Y"), (us10, "US 10Y"), (call, "India call money"), (fedfunds, "US Fed funds")):
+            if len(s):
+                fig.add_trace(go.Scatter(x=s.index, y=s.values, name=name, mode="lines"))
+        fig.update_layout(title="Interest rates (%)", height=360, legend=dict(orientation="h"))
+        st.plotly_chart(fig, width="stretch")
+    with c2:
+        fig = go.Figure()
+        for s, name in ((cpi, "CPI inflation YoY %"), (iip, "IIP growth YoY %")):
+            if len(s):
+                fig.add_trace(go.Scatter(x=s.index, y=s.values, name=name, mode="lines+markers"))
+        fig.update_layout(title="Inflation & industrial growth", height=360, legend=dict(orientation="h"))
+        st.plotly_chart(fig, width="stretch")
+
+    c1, c2 = st.columns(2)
+    with c1:
+        fig = make_subplots(specs=[[{"secondary_y": True}]])
+        if len(inr):
+            fig.add_trace(go.Scatter(x=inr.index, y=inr, name="USD/INR"), secondary_y=False)
+        if "Dollar Index" in idx:
+            fig.add_trace(go.Scatter(x=idx.index, y=idx["Dollar Index"], name="Dollar Index"), secondary_y=True)
+        fig.update_layout(title="Rupee vs dollar strength", height=360, legend=dict(orientation="h"))
+        st.plotly_chart(fig, width="stretch")
+    with c2:
+        fig = make_subplots(specs=[[{"secondary_y": True}]])
+        if len(brent_inr):
+            fig.add_trace(go.Scatter(x=brent_inr.index, y=brent_inr, name="Brent in ₹/bbl"), secondary_y=False)
+        if len(cli):
+            fig.add_trace(go.Scatter(x=cli.index, y=cli, name="OECD CLI India"), secondary_y=True)
+        fig.update_layout(title="Crude in rupees & growth momentum", height=360, legend=dict(orientation="h"))
+        st.plotly_chart(fig, width="stretch")
+
+    st.markdown("### Global markets")
+    g = []
+    for name in list(GLOBAL_MARKETS) + ["Nifty 50"]:
+        if name in idx:
+            s = idx[name]
+            v, dt = last_valid(s)
+            g.append({"Market": name, "Last": round(v, 2), "1W %": pct_change_n(s, 5), "1M %": pct_change_n(s, 21),
+                      "3M %": pct_change_n(s, 63), "1Y %": pct_change_n(s, 252), "As of": dt.date() if dt is not None else None})
+    st.dataframe(pd.DataFrame(g).round(1), hide_index=True, width="stretch")
+
+
+# ==========================================================================
+# 2. MARKET PULSE
+# ==========================================================================
+with tabs[1]:
+    st.subheader("Indices")
+    rows = []
+    for name in BROAD_INDICES:
+        if name in idx:
+            s = idx[name]
+            v, _ = last_valid(s)
+            rows.append({"Index": name, "Last": round(v, 1), "1D %": pct_change_n(s, 1), "1W %": pct_change_n(s, 5),
+                         "1M %": pct_change_n(s, 21), "3M %": pct_change_n(s, 63), "1Y %": pct_change_n(s, 252),
+                         "3Y %": pct_change_n(s, 756),
+                         "From high %": (v / s.dropna().tail(252).max() - 1) * 100})
+    st.dataframe(pd.DataFrame(rows).round(1), hide_index=True, width="stretch")
+
+    period = st.select_slider("Chart window", ["3M", "6M", "1Y", "3Y", "5Y"], value="1Y", key="pulse_win")
+    ndays = {"3M": 63, "6M": 126, "1Y": 252, "3Y": 756, "5Y": 1260}[period]
+    w = idx[[c for c in BROAD_INDICES if c in idx]].dropna(how="all").tail(ndays)
+    reb = w / w.bfill().iloc[0] * 100
+    st.plotly_chart(px.line(reb, title=f"Large vs mid vs small caps (rebased to 100, {period})", height=380),
+                    width="stretch")
+
+    b = load_ts("breadth.csv")
+    if not b.empty:
+        st.markdown("### Breadth — is the rally broad or narrow?")
+        bw = b.tail(ndays)
+        c1, c2 = st.columns(2)
+        with c1:
+            fig = go.Figure()
+            fig.add_trace(go.Scatter(x=bw.index, y=bw["pct_above_50dma"], name="% above 50DMA"))
+            fig.add_trace(go.Scatter(x=bw.index, y=bw["pct_above_200dma"], name="% above 200DMA"))
+            fig.add_hline(y=50, line_dash="dot")
+            fig.update_layout(title="Nifty 500: % of stocks above moving averages", height=360,
+                              yaxis_range=[0, 100], legend=dict(orientation="h"))
+            st.plotly_chart(fig, width="stretch")
+        with c2:
+            fig = go.Figure()
+            fig.add_trace(go.Bar(x=bw.index, y=bw["new_52w_highs"], name="New 52W highs"))
+            fig.add_trace(go.Bar(x=bw.index, y=-bw["new_52w_lows"], name="New 52W lows"))
+            fig.update_layout(title="New highs vs new lows", height=360, barmode="relative",
+                              legend=dict(orientation="h"))
+            st.plotly_chart(fig, width="stretch")
+        fig = make_subplots(specs=[[{"secondary_y": True}]])
+        fig.add_trace(go.Scatter(x=bw.index, y=bw["ad_line"], name="Advance-decline line"), secondary_y=False)
+        if "Nifty 500" in idx:
+            fig.add_trace(go.Scatter(x=bw.index, y=idx["Nifty 500"].reindex(bw.index), name="Nifty 500"),
+                          secondary_y=True)
+        fig.update_layout(title="A/D line vs Nifty 500 (divergence = warning)", height=340, legend=dict(orientation="h"))
+        st.plotly_chart(fig, width="stretch")
+        st.caption("Built from today's Nifty 500 members, so older history has some survivorship bias.")
+
+    c1, c2 = st.columns(2)
+    with c1:
+        st.markdown("### FII / DII cash flows")
+        flows = load("flows.csv")
+        if flows.empty:
+            st.info("No flow data yet.")
+        else:
+            f = flows.copy()
+            f["Date"] = pd.to_datetime(f["Date"])
+            piv = f.pivot_table(index="Date", columns="Category", values="Net Cr").sort_index()
+            fig = go.Figure([go.Bar(x=piv.index, y=piv[c], name=c) for c in piv.columns])
+            fig.update_layout(title="Net buying (₹ Cr) — history builds from first pipeline run", height=340,
+                              barmode="group", legend=dict(orientation="h"))
+            st.plotly_chart(fig, width="stretch")
+            st.dataframe(piv.tail(10).sort_index(ascending=False), width="stretch")
+    with c2:
+        st.markdown("### Valuation (NSE)")
+        val = load("valuation.csv")
+        if val.empty:
+            st.info("No valuation data yet.")
+        else:
+            latest = val.sort_values("Date").groupby("Index").tail(1)
+            latest["Earnings yield %"] = (100 / latest["PE"]).round(2)
+            st.dataframe(latest[["Index", "Date", "PE", "PB", "DivYield", "Earnings yield %"]],
+                         hide_index=True, width="stretch")
+            n50 = val[val["Index"] == "NIFTY 50"].copy()
+            if len(n50) > 1:
+                n50["Date"] = pd.to_datetime(n50["Date"])
+                st.plotly_chart(px.line(n50, x="Date", y="PE", title="Nifty 50 P/E (tracked since first run)",
+                                        height=260), width="stretch")
+
+    c1, c2 = st.columns(2)
+    with c1:
+        if "India VIX" in idx:
+            v = idx["India VIX"].dropna().tail(ndays)
+            fig = px.line(v, title="India VIX (fear gauge)", height=300)
+            fig.add_hrect(y0=20, y1=max(40, v.max()), opacity=0.1, fillcolor="red", line_width=0)
+            fig.update_layout(showlegend=False)
+            st.plotly_chart(fig, width="stretch")
+    with c2:
+        pcr = load("pcr.csv")
+        if not pcr.empty:
+            last = pcr.iloc[-1]
+            st.metric("Nifty put/call ratio (OI, nearest expiry)", fmt(last["PCR"], 2),
+                      help=">1.3 often = heavy hedging/oversold; <0.7 often = complacent/overbought")
+            st.caption(f"as of {last['Date']} · expiry {last['Expiry']}")
+            if len(pcr) > 1:
+                st.plotly_chart(px.line(pcr, x="Date", y="PCR", height=220), width="stretch")
+        ad = load("market_ad.csv")
+        if not ad.empty:
+            a = ad.iloc[-1]
+            st.metric("All NSE stocks: advances / declines", f"{int(a['Advances'])} / {int(a['Declines'])}")
+
+
+# ==========================================================================
+# 3. SECTORS
+# ==========================================================================
+with tabs[2]:
+    st.subheader("Sector indices")
+    srows = []
+    for name in SECTOR_INDICES:
+        if name in idx:
+            s = idx[name]
+            srows.append({"Sector": name, **{p: pct_change_n(s, n) for p, n in
+                                             (("1W", 5), ("1M", 21), ("3M", 63), ("6M", 126), ("1Y", 252), ("3Y", 756))}})
+    sdf = pd.DataFrame(srows).set_index("Sector")
+    if not sdf.empty:
+        st.plotly_chart(px.imshow(sdf.round(1), text_auto=True, color_continuous_scale="RdYlGn",
+                                  color_continuous_midpoint=0, aspect="auto",
+                                  title="Sector index returns (%)", height=520), width="stretch")
+
+    st.markdown("### Sector rotation (relative strength vs Nifty 50)")
+    st.caption("Right = outperforming Nifty, up = improving. Leading (top-right) → Weakening (bottom-right) → "
+               "Lagging (bottom-left) → Improving (top-left). Simplified RRG: 13-week RS ratio and its 4-week momentum.")
+    if "Nifty 50" in idx:
+        wk = idx.resample("W-FRI").last()
+        pts = []
+        for name in SECTOR_INDICES:
+            if name not in wk:
+                continue
+            rs = (wk[name] / wk["Nifty 50"]).dropna()
+            if len(rs) < 30:
+                continue
+            ratio = 100 * rs / rs.rolling(13).mean()
+            mom = 100 * ratio / ratio.shift(4)
+            for lag in range(4, -1, -1):  # short tail
+                pts.append({"Sector": name, "RS-Ratio": ratio.iloc[-1 - lag], "RS-Momentum": mom.iloc[-1 - lag],
+                            "Week": -lag, "size": 12 if lag == 0 else 5})
+        rrg = pd.DataFrame(pts).dropna()
+        if not rrg.empty:
+            fig = px.line(rrg, x="RS-Ratio", y="RS-Momentum", color="Sector", markers=True, height=560)
+            head = rrg[rrg["Week"] == 0]
+            fig.add_trace(go.Scatter(x=head["RS-Ratio"], y=head["RS-Momentum"], text=head["Sector"],
+                                     mode="text", textposition="top center", showlegend=False))
+            fig.add_vline(x=100, line_dash="dot")
+            fig.add_hline(y=100, line_dash="dot")
+            st.plotly_chart(fig, width="stretch")
+
+    st.markdown("### Nifty 500 industries (from member stocks)")
+    sel_p = st.select_slider("Period", ["1W", "1M", "3M", "6M", "1Y", "3Y"], value="3M", key="ind_p")
+    col = f"{sel_p} %"
+    d = n500.dropna(subset=[col]).copy()
+    d["w"] = d.get("Market Cap Cr", pd.Series(np.nan, index=d.index)).fillna(0)
+    grp = d.groupby("Industry").apply(lambda g: pd.Series({
+        "Stocks": len(g),
+        "Median %": g[col].median(),
+        "Mcap-weighted %": np.average(g[col], weights=g["w"]) if g["w"].sum() > 0 else np.nan,
+        "% above 200DMA": (g["Above 200DMA"] == True).mean() * 100,  # noqa: E712
+    }), include_groups=False).sort_values("Mcap-weighted %", ascending=False).round(1).reset_index()
+    fig = px.bar(grp, x="Industry", y=["Median %", "Mcap-weighted %"], barmode="group", height=420,
+                 title=f"Industry return, {sel_p} (median and market-cap weighted)")
+    st.plotly_chart(fig, width="stretch")
+    st.dataframe(grp, hide_index=True, width="stretch")
+    pick = st.selectbox("Drill into industry", grp["Industry"], key="ind_drill")
+    st.dataframe(n500[n500["Industry"] == pick][["Symbol", "Company", "Price", *RET_COLS, "Signal", "RSI",
+                                                  "RS 3M pp", "PE", "Market Cap Cr"]]
+                 .sort_values(col, ascending=False).round(2), hide_index=True, width="stretch")
+
+
+# ==========================================================================
+# 4. SCANNER
+# ==========================================================================
+with tabs[3]:
+    st.subheader("Nifty 500 scanner (+ theme stocks)")
+    f1, f2, f3, f4 = st.columns(4)
+    inds = f1.multiselect("Industry", sorted(scan["Industry"].dropna().unique()))
+    sigs = f2.multiselect("Signal", sc.SIGNAL_ORDER)
+    cap = f3.selectbox("Size", ["All", "Large (>₹80k Cr)", "Mid (₹25k–80k Cr)", "Small (<₹25k Cr)"])
+    trend = f4.selectbox("Trend", ["All", "Above 200DMA", "Below 200DMA"])
+    g1, g2, g3, g4 = st.columns(4)
+    pe_max = g1.number_input("Max P/E (0 = off)", 0, 500, 0)
+    roe_min = g2.number_input("Min ROE % (0 = off)", 0, 100, 0)
+    near_high = g3.checkbox("Within 5% of 52W high")
+    high_deliv = g4.checkbox("Delivery % above 20D average")
+    f = scan.copy()
+    if inds:
+        f = f[f["Industry"].isin(inds)]
+    if sigs:
+        f = f[f["Signal"].isin(sigs)]
+    if "Market Cap Cr" in f and cap != "All":
+        m = f["Market Cap Cr"]
+        f = f[(m > 80000) if cap.startswith("Large") else ((m >= 25000) & (m <= 80000)) if cap.startswith("Mid") else (m < 25000)]
+    if trend != "All":
+        f = f[f["Above 200DMA"] == (trend == "Above 200DMA")]
+    if pe_max and "PE" in f:
+        f = f[(f["PE"] > 0) & (f["PE"] <= pe_max)]
+    if roe_min and "ROE %" in f:
+        f = f[f["ROE %"] >= roe_min]
+    if near_high:
+        f = f[f["From 52W High %"] >= -5]
+    if high_deliv and "Deliv %" in f:
+        f = f[f["Deliv %"] > f["Deliv % 20D avg"]]
+    show = ["Symbol", "Company", "Industry", "Price", "Signal", *RET_COLS, "Vol Adj Mom", "Mom 12-1 %",
+            "RS 3M pp", "RS 1Y pp", "RSI", "From 52W High %", "Volume Ratio", "Deliv %", "Deliv % 20D avg",
+            "Market Cap Cr", "PE", "PB", "ROE %", "EPS Growth %", "Debt/Equity", "Promoter/Insider %"]
+    show = [c for c in show if c in f]
+    st.caption(f"{len(f)} stocks. 'Vol Adj Mom' = 6-1 and 12-1 month momentum divided by volatility. "
+               "'RS pp' = return minus Nifty 50 return. Returns are blank (not shortened) when a stock lacks the history.")
+    st.dataframe(f[show].sort_values("Vol Adj Mom", ascending=False).round(2),
+                 hide_index=True, width="stretch", height=560)
+    st.download_button("⬇️ Download CSV", f[show].to_csv(index=False), "khaata_scan.csv", "text/csv")
+
+    st.markdown("### 🏆 Top 10 by volatility-adjusted momentum (Nifty 500)")
+    top = n500.nlargest(10, "Vol Adj Mom")
+    st.dataframe(top[["Symbol", "Industry", "Price", "1M %", "6M %", "1Y %", "Vol Adj Mom", "RS 1Y pp", "Signal"]].round(2),
+                 hide_index=True, width="stretch")
+    telegram_button("📤 Send Top 10 momentum to Telegram",
+                    lambda: "<b>🚨 Top 10 momentum (vol-adjusted)</b>\n\n" + "\n".join(
+                        f"• {r.Symbol} ₹{r.Price:,.2f} | 1Y {fmt(r['1Y %'])}% | score {r['Vol Adj Mom']:.2f}"
+                        for _, r in top.iterrows()), "tg_top10")
+
+
+# ==========================================================================
+# 5. SIGNALS
+# ==========================================================================
+with tabs[4]:
+    st.subheader("Buy / sell signals")
+    st.markdown("""**One rule set — the same one the Telegram scanner uses:**
+- 🟢 **STRONG BUY**: RSI < 40 and Chaikin money flow > 0 (oversold, money still coming in)
+- 🟩 **WEAK BUY**: RSI < 40
+- 🔴 **STRONG SELL**: below 50DMA **and** MACD below signal
+- 🟠 **WEAK SELL**: below 50DMA **or** MACD below signal
+- ⚪ **HOLD**: none of the above""")
+    summary = load("backtest_summary.csv")
+    gate_ok, gate_msg = sc.telegram_quality_gate(summary[summary["group"] == "ALL RSI<40 ENTRIES"]) \
+        if not summary.empty else (False, "No backtest yet")
+    (st.success if gate_ok else st.warning)(f"Quality gate: {gate_msg}")
+    counts = n500["Signal"].value_counts()
+    cc = st.columns(5)
+    for c, k in zip(cc, sc.SIGNAL_ORDER):
+        c.metric(f"{sc.SIGNAL_EMOJI[k]} {k}", int(counts.get(k, 0)))
+    only = st.radio("Show", sc.SIGNAL_ORDER[:4], horizontal=True, key="sig_show")
+    sel = scan[scan["Signal"] == only].copy()
+    sel = sel.sort_values("Vol Adj Mom", ascending=only.endswith("SELL"))
+    st.dataframe(sel[["Symbol", "Industry", "Price", "RSI", "CMF", "Above 200DMA", "Vol Adj Mom", "1M %", "3M %",
+                      "Stop (2ATR)", "Target 2R", "Target 3R", "Volume Ratio", "Deliv %"]].round(2),
+                 hide_index=True, width="stretch")
+    st.caption("BUYs in stocks still above their 200DMA (pullbacks in an uptrend) have historically been more reliable "
+               "than BUYs in downtrends — use the 'Above 200DMA' column.")
+
+    if not summary.empty:
+        st.markdown("### Backtest of the BUY rule (Nifty 500, last 5 years)")
+        st.caption("One entry per dip (first day RSI crosses below 40, then 20-session lock-out), returns net of "
+                   f"{sc.ROUND_TRIP_COST_PCT}% round-trip cost, compared with Nifty 50 over the same window. "
+                   "Uses today's index members, so results are somewhat flattered by survivorship.")
+        st.dataframe(summary.round(2), hide_index=True, width="stretch")
+        trades = load("backtest_recent_trades.csv")
+        if not trades.empty:
+            with st.expander("Most recent backtest entries"):
+                st.dataframe(trades.sort_values("Date", ascending=False), hide_index=True, width="stretch")
+
+    def signal_msg():
+        lines = [f"<b>🚨 Khaata signals</b> ({meta.get('last_session')})", f"Gate: {gate_msg}"]
+        for k in ["STRONG BUY", "STRONG SELL"]:
+            g = scan[scan["Signal"] == k].sort_values("Vol Adj Mom", ascending=k.endswith("SELL")).head(15)
+            lines.append(f"\n<b>{sc.SIGNAL_EMOJI[k]} {k}</b> ({int((scan['Signal'] == k).sum())})")
+            lines += [f"• {r.Symbol} ₹{r.Price:,.2f} | RSI {r.RSI:.0f} | SL ₹{r['Stop (2ATR)']:,.0f}" for _, r in g.iterrows()]
+        return "\n".join(lines)
+    telegram_button("📤 Send signals to Telegram", signal_msg, "tg_signals")
+
+
+# ==========================================================================
+# 6. STOCK DETAIL
+# ==========================================================================
+with tabs[5]:
+    st.subheader("Single stock")
+    syms = scan.sort_values("Symbol")["Symbol"].tolist()
+    default = syms.index("RELIANCE") if "RELIANCE" in syms else 0
+    s = st.selectbox("Stock", syms, index=default, key="stock_pick")
+    r = scan[scan["Symbol"] == s].iloc[0]
+    st.markdown(f"**{r.get('Company') or s}** · {r['Industry']} · Signal: {sc.SIGNAL_EMOJI.get(r['Signal'], '')} {r['Signal']}")
+    k = st.columns(6)
+    k[0].metric("Price", fmt(r["Price"], 2))
+    k[1].metric("1Y", fmt(r["1Y %"], 1, "%"))
+    k[2].metric("vs Nifty 1Y", fmt(r.get("RS 1Y pp"), 1, " pp", sign=True))
+    k[3].metric("RSI", fmt(r["RSI"], 0))
+    k[4].metric("From 52W high", fmt(r["From 52W High %"], 1, "%"))
+    k[5].metric("Max DD 3Y", fmt(r["Max DD 3Y %"], 0, "%"))
+    k = st.columns(6)
+    for c, (lab, key, d_, suf) in zip(k, [("Market cap", "Market Cap Cr", 0, " Cr"), ("P/E", "PE", 1, ""),
+                                         ("P/B", "PB", 1, ""), ("ROE", "ROE %", 1, "%"),
+                                         ("EPS growth", "EPS Growth %", 1, "%"), ("Promoter/insider", "Promoter/Insider %", 1, "%")]):
+        c.metric(lab, fmt(r.get(key), d_, suf))
+    with st.spinner("Loading chart…"):
+        h = fetch_ohlc(sc.yahoo_symbol(s))
+    if not h.empty:
+        ind = sc.add_indicators(h)
+        fig = make_subplots(rows=2, cols=1, shared_xaxes=True, row_heights=[0.72, 0.28], vertical_spacing=0.03)
+        fig.add_trace(go.Candlestick(x=h.index, open=h["Open"], high=h["High"], low=h["Low"], close=h["Close"], name=s), 1, 1)
+        fig.add_trace(go.Scatter(x=ind.index, y=ind["SMA50"], name="50DMA", line=dict(width=1)), 1, 1)
+        fig.add_trace(go.Scatter(x=ind.index, y=ind["SMA200"], name="200DMA", line=dict(width=1)), 1, 1)
+        fig.add_trace(go.Scatter(x=ind.index, y=ind["RSI14"], name="RSI", line=dict(width=1)), 2, 1)
+        fig.add_hline(y=40, line_dash="dot", row=2, col=1)
+        fig.add_hline(y=70, line_dash="dot", row=2, col=1)
+        fig.update_layout(height=620, xaxis_rangeslider_visible=False, legend=dict(orientation="h"))
+        st.plotly_chart(fig, width="stretch")
+    dl = load("delivery.csv")
+    if not dl.empty:
+        ds = dl[dl["Symbol"] == s]
+        if len(ds):
+            st.plotly_chart(px.bar(ds, x="Date", y="Deliv %", title="Delivery % (share of traded volume actually taken delivery)",
+                                   height=260), width="stretch")
+    rq = load("results_quarters.csv")
+    rs_ = results_df[results_df["Symbol"] == s] if not results_df.empty else pd.DataFrame()
+    if not rs_.empty:
+        x = rs_.iloc[0]
+        st.markdown(f"**Results** · next: {x.get('Next Result') or '—'} · last: {x.get('Last Result') or '—'} · "
+                    f"EPS surprise last: {fmt(x.get('Last Surprise %'), 1, '%', sign=True)} · "
+                    f"beats in last 4: {fmt(x.get('Beats (last 4)'), 0)}")
+    if not rq.empty and (rq["Symbol"] == s).any():
+        q = rq[rq["Symbol"] == s]
+        fig = make_subplots(specs=[[{"secondary_y": True}]])
+        fig.add_trace(go.Bar(x=q["Quarter"], y=q["Revenue Cr"], name="Revenue ₹Cr"), secondary_y=False)
+        fig.add_trace(go.Bar(x=q["Quarter"], y=q["Net Profit Cr"], name="Net profit ₹Cr"), secondary_y=False)
+        if "Operating Profit Cr" in q:
+            fig.add_trace(go.Scatter(x=q["Quarter"], y=q["Operating Profit Cr"] / q["Revenue Cr"] * 100,
+                                     name="Operating margin %", mode="lines+markers"), secondary_y=True)
+        fig.update_layout(title="Quarterly results (consolidated)", height=320, barmode="group",
+                          legend=dict(orientation="h"))
+        st.plotly_chart(fig, width="stretch")
+    deals_df = load("deals.csv")
+    if not deals_df.empty and (deals_df["Symbol"] == s).any():
+        st.markdown("**Recent bulk/block deals**")
+        st.dataframe(deals_df[deals_df["Symbol"] == s], hide_index=True, width="stretch")
+
+
+# ==========================================================================
+# 7. PORTFOLIO BUILDER
+# ==========================================================================
 def interpolate(risk, v1, v5, v10):
-    if risk <= 5: return v1 + (v5 - v1) * (risk - 1) / 4
-    return v5 + (v10 - v5) * (risk - 5) / 5
+    return v1 + (v5 - v1) * (risk - 1) / 4 if risk <= 5 else v5 + (v10 - v5) * (risk - 5) / 5
+
 
 def cap_weights(weights, max_w):
     w = np.array(weights, dtype=float)
-    while True:
+    for _ in range(100):
         excess = np.sum(np.clip(w - max_w, 0, None))
-        if excess < 1e-6: break
+        if excess < 1e-9:
+            break
         w = np.clip(w, None, max_w)
-        uncapped_mask = w < max_w
-        if not np.any(uncapped_mask): break
-        w[uncapped_mask] += excess * (w[uncapped_mask] / np.sum(w[uncapped_mask]))
-    return w / np.sum(w)
+        free = w < max_w
+        if not free.any():
+            break
+        w[free] += excess * w[free] / w[free].sum()
+    return w / w.sum()
 
-# ==========================================
-# MARKET DRIVERS & TIMESTAMP
-# ==========================================
-with st.expander("🚨 Current Market Drivers & Risks", expanded=False):
-    current_topics = [
-        {"Topic": "FPI Flows", "Detail": "Monitor foreign portfolio investment flows.", "Market Impact": "⚪ Verify latest data"},
-        {"Topic": "Inflation & RBI Rates", "Detail": "Higher inflation and rates can pressure valuations.", "Market Impact": "⚪ Monitor"},
-        {"Topic": "Crude Oil & Geopolitics", "Detail": "Higher crude prices can increase India's import bill.", "Market Impact": "⚪ Monitor"},
-        {"Topic": "Global Technology", "Detail": "Global technology sentiment can influence Indian IT stocks.", "Market Impact": "⚪ Monitor"},
-        {"Topic": "Earnings & Valuations", "Detail": "Track earnings growth against market valuations.", "Market Impact": "⚪ Monitor"}
-    ]
-    st.dataframe(pd.DataFrame(current_topics), use_container_width=True, hide_index=True)
 
-@st.cache_data(ttl=60)
-def get_last_scan():
-    try:
-        url = "https://raw.githubusercontent.com/prabhakarj2001/Khaata/main/scan_status.json"
-        response = requests.get(url, timeout=10)
-        response.raise_for_status()
-        return response.json().get("last_scan", "Not available")
-    except Exception:
-        return "Not available"
+with tabs[6]:
+    st.subheader("💼 Portfolio builder")
+    st.caption("A quantitative screening model, not financial advice and not a return forecast.")
+    c1, c2, c3 = st.columns(3)
+    amount = c1.number_input("Investment amount (₹)", min_value=1000, value=40000, step=1000)
+    horizon = c2.select_slider("Horizon", ["Under 6 months", "6-24 months", "3+ years"], value="6-24 months")
+    risk = c3.slider("Risk tolerance (1-10)", 1, 10, 5)
+    c3.write(f"Profile: **{'Conservative' if risk <= 3 else 'Balanced' if risk <= 7 else 'Aggressive'}**")
 
-# ==========================================
-# TELEGRAM
-# ==========================================
-def send_telegram_message(token, chat_id, message):
-    if not token or not chat_id:
-        return False, "Add TG_TOKEN and TG_CHAT_ID in Streamlit Secrets."
-    url = f"https://api.telegram.org/bot{token}/sendMessage"
-    try:
-        lines = message.split("\n")
-        chunks = []
-        current = ""
-        for line in lines:
-            if len(current) + len(line) + 1 > 3900:
-                chunks.append(current)
-                current = ""
-            current += line + "\n"
-        if current.strip():
-            chunks.append(current)
-        for chunk in chunks:
-            response = requests.post(url, json={"chat_id": chat_id, "text": chunk, "parse_mode": "HTML"}, timeout=15)
-            result = response.json()
-            if not result.get("ok"):
-                return False, result.get("description", "Telegram error")
-        return True, "Sent successfully"
-    except Exception as e:
-        return False, str(e)
+    if st.button("Build portfolio"):
+        num_pos = int(round(interpolate(risk, 18, 13, 10)))
+        num_pos = min(num_pos, max(3, int(amount // 3000)))
+        max_w = interpolate(risk, 0.07, 0.10, 0.15)
+        max_sec = interpolate(risk, 0.20, 0.25, 0.35)
+        vol_cap = interpolate(risk, 0.30, 0.45, 0.80)
+        liq_floor = interpolate(risk, 50, 20, 10)
+        stop_mult = interpolate(risk, 3.0, 2.5, 2.0)
+        st.write(f"Holdings: **{num_pos}** · max stock weight **{max_w:.0%}** · max sector **{max_sec:.0%}** · "
+                 f"max volatility **{vol_cap:.0%}** · min daily turnover **₹{liq_floor:.0f} Cr**")
 
-SIGNAL_ORDER = ["STRONG SELL", "STRONG BUY", "WEAK SELL", "WEAK BUY"]
-SIGNAL_EMOJI = {"STRONG SELL": "🔴", "STRONG BUY": "🟢", "WEAK SELL": "🟠", "WEAK BUY": "🟡"}
-
-def allocate_alerts(sig_list, cap):
-    groups = {k: sorted([s for s in sig_list if s["Type"] == k], key=lambda x: x["Impact"], reverse=True) for k in SIGNAL_ORDER}
-    picked = {k: [] for k in SIGNAL_ORDER}
-    picked["STRONG SELL"] = groups["STRONG SELL"][:cap]
-    remaining = cap - len(picked["STRONG SELL"])
-    others = ["STRONG BUY", "WEAK SELL", "WEAK BUY"]
-    pools = {k: list(groups[k]) for k in others}
-    while remaining > 0 and any(pools[k] for k in others):
-        active = [k for k in others if pools[k]]
-        share = max(1, remaining // len(active))
-        for k in active:
-            take = min(share, len(pools[k]), remaining)
-            picked[k] += pools[k][:take]
-            pools[k] = pools[k][take:]
-            remaining -= take
-            if remaining == 0: break
-    return picked, groups
-
-def build_alert_message(sig_list, cap):
-    picked, groups = allocate_alerts(sig_list, cap)
-    shown = sum(len(v) for v in picked.values())
-    msg = f"<b>🚨 Buy/Sell Alerts</b> ({shown} of {len(sig_list)} shown)\n"
-    for k in SIGNAL_ORDER:
-        if not picked[k]: continue
-        extra = len(groups[k]) - len(picked[k])
-        more = f" (+{extra} more)" if extra > 0 else ""
-        msg += f"\n<b>{SIGNAL_EMOJI[k]} {k}{more}</b>\n"
-        for s in picked[k]:
-            msg += f"• {s['Stock']} ₹{s['Price']} | RSI {s['RSI']} | {s['Hold Time']}\n"
-    return msg
-
-# ==========================================
-# SIDEBAR
-# ==========================================
-st.sidebar.header("📱 Telegram Alerts")
-try:
-    tg_token = st.secrets["TG_TOKEN"]
-    tg_chat_id = st.secrets["TG_CHAT_ID"]
-except Exception:
-    tg_token = ""
-    tg_chat_id = ""
-    st.sidebar.warning("Configure Telegram credentials in Streamlit Secrets.")
-
-tg_cap = st.sidebar.slider("Maximum stocks per alert", 10, 100, 30, step=5)
-
-# ==========================================
-# DATA FETCHING
-# ==========================================
-@st.cache_data(ttl=86400)
-def get_nse_data():
-    try:
-        url = "https://archives.nseindia.com/content/indices/ind_nifty500list.csv"
-        response = requests.get(url, headers={"User-Agent": "Mozilla/5.0"}, timeout=15)
-        response.raise_for_status()
-        df = pd.read_csv(io.StringIO(response.text))
-        return df["Symbol"].tolist(), dict(zip(df["Symbol"], df["Industry"]))
-    except Exception:
-        fallback = ["RELIANCE", "TCS", "HDFCBANK", "ICICIBANK", "INFY"]
-        return fallback, {s: "Unknown" for s in fallback}
-
-def get_ret(df, days):
-    if len(df) <= 1: return 0.0
-    actual_days = min(days, len(df) - 1)
-    old_price = df["Close"].iloc[-(actual_days + 1)]
-    current_price = df["Close"].iloc[-1]
-    if pd.isna(old_price) or old_price == 0: return 0.0
-    return ((current_price - old_price) / old_price) * 100
-
-@st.cache_data(ttl=3600)
-def download_data(symbols, period="5y"):
-    all_data = {}
-    for i in range(0, len(symbols), 50):
-        chunk = symbols[i:i + 50]
-        tickers = [s if s.endswith(".NS") else s + ".NS" for s in chunk]
-        try:
-            data = yf.download(tickers, period=period, interval="1d", group_by="ticker", progress=False, threads=True, auto_adjust=True)
-            if data.empty: continue
-            for orig_sym, clean_sym in zip(chunk, tickers):
-                if isinstance(data.columns, pd.MultiIndex) and clean_sym in data.columns.get_level_values(0):
-                    df_stock = data[clean_sym].dropna()
-                elif not isinstance(data.columns, pd.MultiIndex) and len(chunk) == 1:
-                    df_stock = data.dropna()
-                else:
-                    continue
-                if not df_stock.empty:
-                    all_data[orig_sym.replace(".NS", "")] = df_stock
-        except Exception:
-            continue
-    return all_data
-
-@st.cache_data(ttl=3600)
-def get_metals(period="5y"):
-    out = {}
-    for name, ticker in METALS.items():
-        try:
-            d = yf.download(ticker, period=period, interval="1d", progress=False, auto_adjust=True)
-            if d.empty: continue
-            if isinstance(d.columns, pd.MultiIndex): d.columns = d.columns.get_level_values(0)
-            out[name] = d.dropna()
-        except Exception:
-            continue
-    return out
-
-# ==========================================
-# SCANNER ENGINE
-# ==========================================
-st.sidebar.markdown("---")
-st.sidebar.subheader("⚙️ Scanner Settings")
-min_history = st.sidebar.slider("Minimum trading history (days)", 30, 200, 50)
-
-if st.button("🚀 Fetch Nifty 500 Data & Build Dashboard", type="primary"):
-    all_syms, nse_map = get_nse_data()
-    all_syms = [s for s in all_syms if "&" not in s]
-    progress = st.progress(0)
-    status = st.empty()
-    status.info(f"Downloading data for {len(all_syms)} stocks...")
-    p_data = download_data(all_syms, period="5y")
-
-    results = []
-    for index, sym in enumerate(all_syms):
-        df_stock = p_data.get(sym)
-        if df_stock is None or len(df_stock) < min_history: continue
-        try:
-            price = float(df_stock["Close"].iloc[-1])
-            returns = {p: get_ret(df_stock, days) for p, days in PERIODS.items()}
-            momentum = (returns["1M"] * 0.2 + returns["6M"] * 0.3 + returns["1Y"] * 0.5)
-            ma50 = df_stock["Close"].rolling(50).mean().iloc[-1]
-            ma200 = df_stock["Close"].rolling(200).mean().iloc[-1]
-            trend = "🟢 Up" if price > ma50 else "🔴 Down"
-            if pd.notna(ma200):
-                long_trend = "🟢 Bullish" if price > ma200 else "🔴 Bearish"
-            else:
-                long_trend = "⚪ Insufficient data"
-            avg_volume = df_stock["Volume"].rolling(20).mean().iloc[-1]
-            current_volume = df_stock["Volume"].iloc[-1]
-            volume_ratio = (current_volume / avg_volume if pd.notna(avg_volume) and avg_volume > 0 else 0)
-            volume_status = "🚨 SPIKE" if volume_ratio >= 2 else "Normal"
-            
-            row = {
-                "Stock": sym, "Sector": nse_map.get(sym, "Unknown"), "Price": round(price, 2),
-                "Momentum": round(float(momentum), 1), "Trend": trend, "Long Trend": long_trend,
-                "Volume": round(float(volume_ratio), 2), "Vol": volume_status
-            }
-            for p in PERIODS:
-                row[f"{p} %"] = round(float(returns[p]), 1)
-            results.append(row)
-        except Exception:
-            continue
-        progress.progress((index + 1) / len(all_syms))
-
-    st.session_state.df = pd.DataFrame(results)
-    st.session_state.p_data = p_data
-    status.empty()
-    progress.empty()
-    st.success(f"Successfully scanned {len(results)} stocks.")
-
-# ==========================================
-# DASHBOARD
-# ==========================================
-if ("df" in st.session_state and not st.session_state.df.empty):
-    df = st.session_state.df
-    st.markdown(f"**Last automated scan:** {get_last_scan()}")
-    c1, c2, c3, c4 = st.columns(4)
-    c1.metric("Stocks Scanned", len(df))
-    c2.metric("Bullish Stocks", int((df["Trend"] == "🟢 Up").sum()))
-    c3.metric("Bearish Stocks", int((df["Trend"] == "🔴 Down").sum()))
-    c4.metric("Volume Spikes", int((df["Vol"] == "🚨 SPIKE").sum()))
-
-    tab1, tab2, tab3, tab4, tab5, tab6, tab7, tab_hot = st.tabs([
-        "📉 Sensex", "🏆 Top 10", "📊 Scanner", "🏢 Sectors", 
-        "🥇 Metals", "📈 Buy/Sell", "💼 Portfolio Builder", "🔥 Hot Themes"
-    ])
-
-    with tab1:
-        st.subheader("Sensex Performance")
-        s_df = yf.download("^BSESN", period="1y", interval="1d", progress=False, auto_adjust=True)
-        if not s_df.empty:
-            if isinstance(s_df.columns, pd.MultiIndex): s_df.columns = s_df.columns.get_level_values(0)
-            fig_s = go.Figure(data=[go.Candlestick(x=s_df.index, open=s_df["Open"], high=s_df["High"], low=s_df["Low"], close=s_df["Close"])])
-            fig_s.update_layout(template="plotly_dark", xaxis_rangeslider_visible=False, height=450)
-            st.plotly_chart(fig_s, use_container_width=True)
+        e = n500[(n500["History"] >= 252) & (n500["Above 200DMA"] == True) & (n500["3M %"] > 0)  # noqa: E712
+                 & (n500["Volatility 1Y"] <= vol_cap) & (n500["Turnover Cr (20D)"] >= liq_floor)].copy()
+        if e.empty:
+            st.error("No stocks pass the filters at this risk level.")
+            st.stop()
+        rank = lambda s: s.rank(pct=True)  # noqa: E731
+        if horizon == "Under 6 months":
+            pull = e["RSI"].between(30, 50).astype(float)
+            e["Score"] = 0.4 * pull + 0.3 * rank(e["3M %"]) + 0.3 * e["Above 50DMA"].astype(float)
+        elif horizon == "6-24 months":
+            e["Score"] = 0.5 * rank(e["Vol Adj Mom"]) + 0.25 * rank(e["6M %"]) + 0.25 * e["Above 50DMA"].astype(float)
         else:
-            st.warning("Sensex data unavailable.")
+            consistency = (e[["1Y %", "3Y %", "5Y %"]] > 0).sum(axis=1) / 3
+            quality = rank(e["ROE %"]) if "ROE %" in e else 0.5
+            e["Score"] = 0.3 * consistency + 0.3 * rank(-e["Max DD 3Y %"].abs()) + 0.2 * rank(-e["Volatility 1Y"]) \
+                + 0.2 * (quality.fillna(0.5) if hasattr(quality, "fillna") else quality)
+        lowvol_w = (10 - risk) / 10 * 0.4
+        e["Score"] = e["Score"] * (1 - lowvol_w) + rank(-e["Volatility 1Y"]) * lowvol_w
+        e = e.sort_values("Score", ascending=False)
 
-    with tab2:
-        st.subheader("🏆 Top 10 Multi-Period Performers")
-        top10 = df.nlargest(10, "Momentum")
-        st.dataframe(top10[["Stock", "Sector", "Price", "1M %", "3M %", "6M %", "1Y %", "3Y %", "5Y %", "Momentum", "Trend"]], use_container_width=True, hide_index=True)
+        limit = max(1, math.ceil(max_sec * num_pos))
+        picked, per_sec = [], {}
+        for _, c in e.iterrows():
+            if per_sec.get(c["Industry"], 0) < limit:
+                picked.append(c)
+                per_sec[c["Industry"]] = per_sec.get(c["Industry"], 0) + 1
+            if len(picked) >= num_pos:
+                break
+        p = pd.DataFrame(picked).reset_index(drop=True)
+        inv = 1 / p["Volatility 1Y"].clip(lower=0.05)
+        p["Weight"] = cap_weights((inv / inv.sum()).tolist(), max(max_w, 1 / len(p)))
+        p["Target"] = p["Weight"] * amount
+        p["Shares"] = np.floor(p["Target"] / p["Price"]).astype(int)
+        p["Invested"] = p["Shares"] * p["Price"]
+        left = amount - p["Invested"].sum()
+        while True:
+            gap = (p["Target"] - p["Invested"]).where(p["Price"] <= left)
+            if gap.dropna().empty:
+                break
+            i = gap.idxmax()
+            p.loc[i, "Shares"] += 1
+            p.loc[i, "Invested"] += p.loc[i, "Price"]
+            left -= p.loc[i, "Price"]
+        p["Stop"] = p["Price"] - stop_mult * p["ATR"]
+        invested = p["Invested"].sum()
+        m = st.columns(4)
+        m[0].metric("Budget", f"₹{amount:,.0f}")
+        m[1].metric("Invested", f"₹{invested:,.0f}")
+        m[2].metric("Left over", f"₹{amount - invested:,.0f}")
+        m[3].metric("Deployed", f"{invested / amount:.1%}")
+        st.plotly_chart(px.pie(p[p["Invested"] > 0], values="Invested", names="Symbol", hole=0.45,
+                               title="Allocation"), width="stretch")
+        p["Weight %"] = (p["Invested"] / amount * 100).round(2)
+        out = p[["Symbol", "Industry", "Price", "Weight %", "Shares", "Invested", "Stop", "Vol Adj Mom", "3M %", "RSI",
+                 "Volatility 1Y", "Score"]].round(2)
+        st.dataframe(out, hide_index=True, width="stretch")
+        st.download_button("⬇️ Download portfolio CSV", out.to_csv(index=False), "khaata_portfolio.csv", "text/csv")
 
-    with tab3:
-        st.subheader(f"Full Market Scanner ({len(df)} stocks)")
-        sector_filter = st.multiselect("Filter by sector", sorted(df["Sector"].dropna().unique()))
-        trend_filter = st.multiselect("Filter by trend", ["🟢 Up", "🔴 Down"])
-        filtered = df.copy()
-        if sector_filter: filtered = filtered[filtered["Sector"].isin(sector_filter)]
-        if trend_filter: filtered = filtered[filtered["Trend"].isin(trend_filter)]
-        st.dataframe(filtered.sort_values(["Vol", "Momentum"], ascending=[False, False]), use_container_width=True, hide_index=True)
-        st.download_button("⬇️ Download Scanner CSV", filtered.to_csv(index=False), file_name="market_scanner.csv", mime="text/csv")
+        st.markdown("### Historical risk check (these stocks, these weights)")
+        with st.spinner("Downloading history…"):
+            closes = pd.DataFrame({s_: fetch_ohlc(sc.yahoo_symbol(s_), "5y")["Close"] for s_ in p["Symbol"]}).dropna()
+        if "Nifty 50" in idx and len(closes) > 63:
+            w_ = p.set_index("Symbol")["Invested"] / invested
+            pr = closes.pct_change().mul(w_, axis=1).sum(axis=1).dropna()
+            nr = idx["Nifty 50"].pct_change()
+            both = pd.concat([pr.rename("P"), nr.rename("N")], axis=1, join="inner").dropna()
+            cum = (1 + both["P"]).cumprod()
+            r_ = st.columns(5)
+            r_[0].metric("Worst 1M", f"{(cum / cum.shift(21) - 1).min():.1%}")
+            r_[1].metric("Worst 3M", f"{(cum / cum.shift(63) - 1).min():.1%}")
+            r_[2].metric("Max drawdown", f"{(cum / cum.cummax() - 1).min():.1%}")
+            r_[3].metric("Volatility", f"{both['P'].std() * np.sqrt(252):.1%}")
+            r_[4].metric("Beta vs Nifty", f"{np.cov(both['P'], both['N'])[0, 1] / both['N'].var():.2f}")
+            st.caption(f"Over {len(both)} sessions where all holdings traded. Not a forecast.")
+        st.session_state["portfolio_msg"] = (
+            f"<b>💼 Khaata portfolio</b>\nBudget ₹{amount:,.0f} · invested ₹{invested:,.0f} · risk {risk}/10 · {horizon}\n\n"
+            + "\n".join(f"• <b>{x.Symbol}</b>: {x.Shares} @ ₹{x.Price:,.2f} (stop ₹{x.Stop:,.2f})"
+                        for x in p.itertuples() if x.Shares > 0))
+    if "portfolio_msg" in st.session_state:
+        telegram_button("📤 Send portfolio to Telegram", lambda: st.session_state["portfolio_msg"], "tg_pf")
 
-    with tab4:
-        st.subheader("Sector Performance")
-        sel_p = st.select_slider("Timeline", options=list(PERIODS.keys()), value="1Y", key="sec_period")
-        col = f"{sel_p} %"
-        sec_perf = df.groupby("Sector")[col].mean().reset_index().sort_values(by=col, ascending=False)
-        fig = px.bar(sec_perf, x="Sector", y=col, color=col, color_continuous_scale="RdYlGn", color_continuous_midpoint=0, title=f"Sector Average Return ({sel_p})")
-        fig.update_layout(template="plotly_dark")
-        st.plotly_chart(fig, use_container_width=True)
-        sel = st.selectbox("Drill Down Sector", sec_perf["Sector"].tolist(), key="sec_drill")
-        if sel: st.dataframe(df[df["Sector"] == sel].sort_values(by=col, ascending=False), use_container_width=True, hide_index=True)
 
-    with tab5:
-        st.subheader("🥇 Metals & Market Momentum")
-        metal_data = get_metals("5y")
-        if metal_data:
-            flow_data = []
-            for name, d in metal_data.items():
-                rsi = ta.momentum.RSIIndicator(d["Close"], window=14).rsi().iloc[-1]
-                status = "🔴 Overbought" if rsi > 70 else "🟢 Oversold" if rsi < 30 else "⚪ Neutral"
-                row = {"Metal": name, "Price": round(float(d["Close"].iloc[-1]), 2)}
-                for p, days in PERIODS.items():
-                    row[f"{p} %"] = round(float(get_ret(d, days)), 1)
-                row.update({"RSI": round(float(rsi), 1), "Momentum Status": status})
-                flow_data.append(row)
-            st.dataframe(pd.DataFrame(flow_data), use_container_width=True, hide_index=True)
-            m_p = st.select_slider("Chart timeline", options=list(PERIODS.keys()), value="1Y", key="metal_period")
-            n = PERIODS[m_p]
-            fig_m = go.Figure()
-            for name, d in metal_data.items():
-                w = d["Close"].tail(n + 1)
-                if len(w) > 1: fig_m.add_trace(go.Scatter(x=w.index, y=(w / w.iloc[0]) * 100, mode="lines", name=name))
-            fig_m.update_layout(title=f"Metals ({m_p} trend, rebased to 100)", template="plotly_dark", height=400)
-            st.plotly_chart(fig_m, use_container_width=True)
+# ==========================================================================
+# 8. THEMES
+# ==========================================================================
+with tabs[7]:
+    st.subheader("🔥 Hot themes")
+    st.caption("Company lists, policy figures and global market caps are hand-entered estimates (not verified). "
+               "Prices, momentum and fundamentals below are live from the pipeline.")
+    label_to_key = {v: k for k, v in THEME_LABELS.items()}
+    choice = label_to_key[st.radio("Theme", list(THEME_LABELS.values()), horizontal=True)]
+    t = THEME_REGISTRY[choice]
+    direct = [x["ticker"].replace(".NS", "") for x in t["india_direct"]]
+    indirect = [x["ticker"].replace(".NS", "") for x in t["india_indirect"]]
+    syms_t = list(dict.fromkeys(direct + indirect))
+    td = scan[scan["Symbol"].isin(syms_t)].copy()
+    td["Exposure"] = np.where(td["Symbol"].isin(direct), "Direct", "Indirect")
+    k = st.columns(5)
+    k[0].metric("Median 1M", fmt(td["1M %"].median(), 1, "%"))
+    k[1].metric("Median 1Y", fmt(td["1Y %"].median(), 1, "%"))
+    k[2].metric("Median vs Nifty 1Y", fmt(td["RS 1Y pp"].median(), 1, " pp", sign=True))
+    k[3].metric("Breadth >200DMA", fmt((td["Above 200DMA"] == True).mean() * 100, 0, "%"))  # noqa: E712
+    k[4].metric("Stocks with data", f"{len(td)}/{len(syms_t)}")
+    missing = sorted(set(syms_t) - set(td["Symbol"]))
+    if missing:
+        st.caption("No Yahoo data for: " + ", ".join(missing) + " (ticker may have changed or been delisted).")
+    if not td.empty:
+        st.plotly_chart(px.bar(td.sort_values("1Y %", ascending=False), x="Symbol", y=["1M %", "3M %", "1Y %"],
+                               barmode="group", title="Theme stock returns", height=380), width="stretch")
+        st.dataframe(td[["Symbol", "Exposure", "Price", "Signal", "1M %", "6M %", "1Y %", "RS 1Y pp", "RSI",
+                         "Vol Adj Mom", "Market Cap Cr", "PE", "ROE %", "EPS Growth %"]
+                        if "PE" in td else ["Symbol", "Exposure", "Price", "Signal", "1M %", "1Y %"]].round(2),
+                     hide_index=True, width="stretch")
+        corr_syms = td["Symbol"].tolist()[:12]
+        if len(corr_syms) >= 2 and st.checkbox("Show return correlation (downloads data)", key="theme_corr"):
+            rets = pd.DataFrame({s_: fetch_ohlc(sc.yahoo_symbol(s_), "1y")["Close"].pct_change() for s_ in corr_syms}).dropna()
+            st.plotly_chart(px.imshow(rets.corr().round(2), text_auto=True, color_continuous_scale="RdBu",
+                                      zmin=-1, zmax=1, height=500), width="stretch")
+    c1, c2 = st.columns(2)
+    c1.markdown("**Direct plays**")
+    c1.dataframe(pd.DataFrame(t["india_direct"]), hide_index=True, width="stretch")
+    c2.markdown("**Indirect / value chain**")
+    c2.dataframe(pd.DataFrame(t["india_indirect"]), hide_index=True, width="stretch")
+    st.markdown("**Global leaders (market caps are rough estimates)**")
+    st.dataframe(pd.DataFrame(t["global_universe"]), hide_index=True, width="stretch")
+    st.markdown("**Policy KPIs (verify)**")
+    kc = st.columns(len(t["policy_kpis"]))
+    for c, item in zip(kc, t["policy_kpis"]):
+        c.metric(item["label"], item["value"])
+        c.caption(item["as_of"])
+    st.dataframe(pd.DataFrame(t["policy_timeline"]), hide_index=True, width="stretch")
+    rk = pd.DataFrame(t["risks"])
+    st.plotly_chart(px.scatter(rk, x="likelihood", y="impact", color="category", text="risk", height=420,
+                               title="Risk map (1–5)").update_traces(textposition="top center")
+                    .update_layout(xaxis_range=[0.5, 5.5], yaxis_range=[0.5, 5.5]), width="stretch")
+    st.dataframe(pd.DataFrame(t["watchlist"]), hide_index=True, width="stretch")
+    for u in t["source_urls"]:
+        st.markdown(f"- {u}")
+
+
+# ==========================================================================
+# 9. COMMODITIES
+# ==========================================================================
+with tabs[8]:
+    st.subheader("🥇 Commodities (USD and ₹)")
+    inr = idx.get("USD/INR")
+    rows = []
+    conv = {"Gold (USD/oz)": ("₹/10g", 10 / 31.1035), "Silver (USD/oz)": ("₹/kg", 1000 / 31.1035),
+            "Copper (USD/lb)": ("₹/kg", 2.20462), "Platinum (USD/oz)": ("₹/10g", 10 / 31.1035),
+            "Palladium (USD/oz)": ("₹/10g", 10 / 31.1035), "Brent Crude": ("₹/bbl", 1)}
+    for name, (unit, k_) in conv.items():
+        if name not in idx:
+            continue
+        s = idx[name].dropna()
+        s_inr = (s * inr * k_).dropna() if inr is not None else pd.Series(dtype=float)
+        rsi = sc.add_indicators(pd.DataFrame({"Close": s, "High": s, "Low": s, "Volume": 1.0}))["RSI14"].iloc[-1]
+        rows.append({"Commodity": name, "USD price": s.iloc[-1], f"₹ price": s_inr.iloc[-1] if len(s_inr) else np.nan,
+                     "₹ unit": unit, "1M % (USD)": pct_change_n(s, 21), "1M % (₹)": pct_change_n(s_inr, 21),
+                     "1Y % (USD)": pct_change_n(s, 252), "1Y % (₹)": pct_change_n(s_inr, 252), "RSI": rsi,
+                     "State": "🔴 Overbought" if rsi > 70 else "🟢 Oversold" if rsi < 30 else "⚪ Neutral"})
+    st.dataframe(pd.DataFrame(rows).round(2), hide_index=True, width="stretch")
+    st.caption("₹ prices are international prices converted at USD/INR — they exclude import duty and GST, so "
+               "MCX/retail prices are higher.")
+    per = st.select_slider("Window", ["3M", "6M", "1Y", "3Y", "5Y"], value="1Y", key="cmd_win")
+    n = {"3M": 63, "6M": 126, "1Y": 252, "3Y": 756, "5Y": 1260}[per]
+    cm = idx[[c for c in conv if c in idx]].dropna(how="all").tail(n)
+    st.plotly_chart(px.line(cm / cm.bfill().iloc[0] * 100, title=f"Rebased to 100 ({per}, USD)", height=400),
+                    width="stretch")
+
+
+# ==========================================================================
+# 10. EVENTS & DEALS
+# ==========================================================================
+with tabs[9]:
+    c1, c2 = st.columns([1, 2])
+    with c1:
+        st.subheader("📅 Upcoming")
+        ev = load("events.csv")
+        ex = load("expiries.csv")
+        items = []
+        if not ev.empty:
+            items += ev.to_dict("records")
+        if not ex.empty:
+            items += [{"Date": d, "Event": "Nifty F&O expiry", "Category": "Derivatives", "Notes": ""} for d in ex["Expiry"].head(6)]
+        ev_df = pd.DataFrame(items)
+        if not ev_df.empty:
+            ev_df["Date"] = pd.to_datetime(ev_df["Date"])
+            ev_df = ev_df[ev_df["Date"] >= pd.Timestamp.now().normalize()].sort_values("Date")
+            ev_df["Date"] = ev_df["Date"].dt.date
+            st.dataframe(ev_df, hide_index=True, width="stretch")
+        st.caption("Add RBI policy dates, results dates, Fed meetings etc. to data/events.csv.")
+    with c2:
+        st.subheader("🐋 Bulk & block deals (last 60 days)")
+        deals_df = load("deals.csv")
+        if deals_df.empty:
+            st.info("No deal data yet.")
         else:
-            st.warning("Metals data unavailable.")
-
-    with tab6:
-        st.subheader("📈 Actionable Signals & Hold Times")
-        col1, col2 = st.columns(2)
-        with col1:
-            if st.button("📤 Send Top 10 Momentum Report"):
-                top10 = df.nlargest(10, "Momentum")
-                msg = "<b>🚨 Market Momentum Report</b>\n\n"
-                for _, r in top10.iterrows():
-                    msg += f"• {r['Stock']} (Score: {r['Momentum']}) ₹{r['Price']}\n"
-                success, err = send_telegram_message(tg_token, tg_chat_id, msg)
-                if success: st.success("Report sent to Telegram.")
-                else: st.error(err)
-        with col2:
-            if st.button("📅 Send Weekly Update"):
-                top10 = df.nlargest(10, "1M %")
-                msg = "<b>📅 Top 10 Stocks by 1M Return</b>\n\n"
-                for _, r in top10.iterrows():
-                    msg += f"• {r['Stock']}: {r['1M %']}% (₹{r['Price']})\n"
-                success, err = send_telegram_message(tg_token, tg_chat_id, msg)
-                if success: st.success("Weekly report sent.")
-                else: st.error(err)
-
-        st.markdown("---")
-        if st.button("🔄 Generate Buy/Sell Alerts"):
-            sig_list = []
-            p_data = st.session_state.p_data
-            progress = st.progress(0)
-            stocks = df["Stock"].tolist()
-            for i, stock in enumerate(stocks):
-                df_h = p_data.get(stock)
-                if df_h is None or len(df_h) < 30: continue
-                try:
-                    close = df_h["Close"]
-                    rsi = ta.momentum.RSIIndicator(close, window=14).rsi().iloc[-1]
-                    macd = ta.trend.MACD(close)
-                    ml = macd.macd().iloc[-1]
-                    ms = macd.macd_signal().iloc[-1]
-                    stock_row = df[df["Stock"] == stock].iloc[0]
-                    mom_score = stock_row["Momentum"]
-
-                    if rsi < 40 and ml > ms:
-                        typ = "STRONG BUY"
-                        hold = "1-2 Months" if mom_score > 15 else "2-3 Weeks"
-                        why = "Low RSI and bullish MACD"
-                    elif rsi < 40:
-                        typ = "WEAK BUY"
-                        hold = "Wait for MACD confirmation"
-                        why = "Low RSI"
-                    elif rsi > 60 and ml < ms:
-                        typ = "STRONG SELL"
-                        hold = "Review exit"
-                        why = "High RSI and bearish MACD"
-                    elif rsi > 60:
-                        typ = "WEAK SELL"
-                        hold = "Consider partial profit"
-                        why = "High RSI"
-                    else:
-                        continue
-
-                    impact = abs(rsi - 50) + abs(mom_score) * 0.5 + (10 if stock_row["Vol"] == "🚨 SPIKE" else 0)
-                    sig_list.append({
-                        "Stock": stock, "Price": round(float(close.iloc[-1]), 2), "RSI": round(float(rsi), 1),
-                        "Type": typ, "Action": f"{SIGNAL_EMOJI[typ]} {typ}", "Hold Time": hold,
-                        "Impact": round(float(impact), 1), "Why?": why
-                    })
-                except Exception: continue
-                progress.progress((i + 1) / len(stocks))
-            progress.empty()
-
-            if sig_list:
-                sig_df = pd.DataFrame(sig_list)
-                sig_df["_order"] = sig_df["Type"].map({k: i for i, k in enumerate(SIGNAL_ORDER)})
-                sig_df = sig_df.sort_values(["_order", "Impact"], ascending=[True, False]).drop(columns=["_order"])
-                st.session_state.sig_df = sig_df
-                success, err = send_telegram_message(tg_token, tg_chat_id, build_alert_message(sig_list, tg_cap))
-                if success: st.success("Buy/Sell alerts sent to Telegram.")
-                else: st.error(f"Telegram error: {err}")
-            else:
-                st.info("No signals generated. Market conditions are neutral.")
-
-        if "sig_df" in st.session_state:
-            st.subheader("Generated Signals")
-            st.dataframe(st.session_state.sig_df, use_container_width=True, hide_index=True)
-            st.download_button("⬇️ Download Signals CSV", st.session_state.sig_df.to_csv(index=False), file_name="buy_sell_signals.csv", mime="text/csv")
-
-    # --- TAB 7: PORTFOLIO BUILDER ---
-    with tab7:
-        st.subheader("💼 Portfolio Builder")
-        st.caption("I'm not a financial advisor. This is a quantitative allocation model, not a return guarantee.")
-
-        col_in1, col_in2, col_in3 = st.columns(3)
-        with col_in1:
-            inv_amount = st.number_input("Investment Amount (₹)", min_value=1000, value=40000, step=1000, key="pb_amount")
-        with col_in2:
-            horizon = st.select_slider("Investment Horizon", options=["Under 6 months", "6-24 months", "3+ years"], value="6-24 months", key="pb_horizon")
-        with col_in3:
-            risk = st.slider("Risk Tolerance (1-10)", 1, 10, 5, key="pb_risk")
-            risk_label = "Conservative" if risk <= 3 else "Balanced" if risk <= 7 else "Aggressive"
-            st.write(f"Profile: **{risk_label}**")
-
-        if st.button("Build Portfolio", key="pb_build_btn"):
-            try:
-                p_data_local = st.session_state.p_data
-                num_pos = int(round(interpolate(risk, 18, 13, 10)))
-                max_w = interpolate(risk, 0.07, 0.10, 0.15)
-                max_sec_w = interpolate(risk, 0.20, 0.25, 0.35)
-                vol_cap = interpolate(risk, 0.25, 0.40, 1.0)
-                liq_floor = interpolate(risk, 50, 20, 10)
-                stop_mult = interpolate(risk, 3.0, 2.5, 2.0)
-
-                # Adjust number of stocks based on investment amount (min 3 stocks)
-                num_pos = min(num_pos, max(3, int(inv_amount // 3000)))
-
-                st.write("### Risk Parameters")
-                st.write(f"Target holdings: **{num_pos}** | Maximum stock weight: **{max_w * 100:.1f}%** | Maximum sector weight: **{max_sec_w * 100:.1f}%**")
-
-                eligible = []
-                for _, market_row in df.iterrows():
-                    sym = market_row["Stock"]
-                    df_p = p_data_local.get(sym)
-                    if df_p is None or len(df_p) < 252: continue
-
-                    try:
-                        close = df_p["Close"].astype(float)
-                        high = df_p["High"].astype(float)
-                        low = df_p["Low"].astype(float)
-                        volume = df_p["Volume"].astype(float)
-                        price = float(close.iloc[-1])
-                        if not np.isfinite(price) or price <= 0: continue
-
-                        daily_returns = close.pct_change().dropna()
-                        vol_1y = float(daily_returns.tail(252).std() * np.sqrt(252))
-                        if not np.isfinite(vol_1y) or vol_1y <= 0: continue
-
-                        liq_cr = float((close * volume).tail(20).mean() / 10000000)
-                        above_200 = (market_row["Long Trend"] == "🟢 Bullish")
-                        rsi = float(ta.momentum.RSIIndicator(close, window=14).rsi().iloc[-1])
-
-                        ret_3m = float(market_row["3M %"])
-                        ret_6m = float(market_row["6M %"])
-                        ret_1y = float(market_row["1Y %"])
-                        ret_3y = float(market_row["3Y %"])
-                        ret_5y = float(market_row["5Y %"])
-                        momentum = float(market_row["Momentum"])
-
-                        pass_vol = vol_1y <= vol_cap or vol_1y <= (vol_cap + 0.15)
-                        pass_liq = liq_cr >= liq_floor or liq_cr >= (liq_floor / 2)
-                        pass_rs = ret_3m > 0
-                        pass_trend = above_200
-
-                        if not (pass_vol and pass_liq and pass_rs and pass_trend): continue
-
-                        if horizon == "Under 6 months":
-                            pullback = 1 if 30 <= rsi <= 50 and above_200 else 0
-                            score = (0.40 * pullback + 0.30 * (ret_3m / 100) + 0.30 * (1 if market_row["Trend"] == "🟢 Up" else 0))
-                        elif horizon == "6-24 months":
-                            score = (0.50 * (momentum / 100) + 0.25 * (ret_6m / 100) + 0.25 * (1 if market_row["Trend"] == "🟢 Up" else 0))
-                        else:
-                            consistency = (1 if ret_1y > 0 else 0) + (1 if ret_3y > 0 else 0) + (1 if ret_5y > 0 else 0)
-                            max_dd = calc_max_drawdown(daily_returns.tail(756))
-                            score = (0.35 * (consistency / 3) + 0.35 * (1 - abs(max_dd)) + 0.30 * (1 - min(vol_1y, 1)))
-
-                        low_vol_score = 1 - min(vol_1y, 1)
-                        vol_weight = ((10 - risk) / 10) * 0.4
-                        score = (score * (1 - vol_weight) + low_vol_score * vol_weight)
-                        if risk >= 8: score += (momentum / 100) * 0.2
-
-                        atr = float(ta.volatility.AverageTrueRange(high, low, close, window=14).average_true_range().iloc[-1])
-                        if not np.isfinite(atr) or atr <= 0: continue
-
-                        eligible.append({
-                            "Stock": sym, "Sector": market_row["Sector"], "Price": price,
-                            "Momentum": momentum, "3M %": ret_3m, "6M %": ret_6m, "1Y %": ret_1y,
-                            "3Y %": ret_3y, "5Y %": ret_5y, "Score": float(score),
-                            "Vol": vol_1y, "Liq": liq_cr, "RSI": rsi, "ATR": atr
-                        })
-                    except Exception: continue
-
-                df_elig = pd.DataFrame(eligible)
-                if df_elig.empty:
-                    st.error("No stocks passed the data checks. Run the market scanner again.")
-                    st.stop()
-
-                df_elig = df_elig.replace([np.inf, -np.inf], np.nan).dropna(subset=["Score", "Price", "Vol"]).sort_values("Score", ascending=False)
-                
-                # Sector Diversification
-                selected, sector_counts = [], {}
-                sector_limit = max(1, int(math.ceil(max_sec_w * num_pos)))
-                for _, candidate in df_elig.iterrows():
-                    sector = candidate["Sector"]
-                    if sector_counts.get(sector, 0) < sector_limit:
-                        selected.append(candidate)
-                        sector_counts[sector] = sector_counts.get(sector, 0) + 1
-                    if len(selected) >= num_pos: break
-
-                # Fill remaining
-                selected_symbols = {item["Stock"] for item in selected}
-                if len(selected) < num_pos:
-                    for _, candidate in df_elig.iterrows():
-                        if candidate["Stock"] in selected_symbols: continue
-                        selected.append(candidate)
-                        selected_symbols.add(candidate["Stock"])
-                        if len(selected) >= num_pos: break
-
-                df_sel = pd.DataFrame(selected).reset_index(drop=True)
-
-                # Weighting
-                inv_vol = 1 / df_sel["Vol"].clip(lower=0.01)
-                raw_weights = inv_vol / inv_vol.sum()
-                effective_max_w = max(max_w, 1 / len(df_sel))
-                df_sel["Weight"] = cap_weights(raw_weights.tolist(), effective_max_w)
-                df_sel["Weight"] = df_sel["Weight"] / df_sel["Weight"].sum()
-
-                # 100% Capital Deployment
-                df_sel["Target Amount"] = df_sel["Weight"] * float(inv_amount)
-                df_sel["Shares"] = np.floor(df_sel["Target Amount"] / df_sel["Price"]).astype(int)
-                df_sel["Invested"] = df_sel["Shares"] * df_sel["Price"]
-
-                remaining = round(float(inv_amount) - df_sel["Invested"].sum(), 2)
-                iteration = 0
-                while remaining > 0 and iteration < 10000:
-                    iteration += 1
-                    df_sel["Remaining Target"] = df_sel["Target Amount"] - df_sel["Invested"]
-                    affordable = df_sel[df_sel["Price"] <= remaining].copy()
-                    if affordable.empty: break
-                    affordable = affordable.sort_values("Remaining Target", ascending=False)
-                    bought = False
-                    for idx in affordable.index:
-                        share_price = float(df_sel.loc[idx, "Price"])
-                        if share_price <= remaining:
-                            df_sel.loc[idx, "Shares"] += 1
-                            df_sel.loc[idx, "Invested"] += share_price
-                            remaining = round(remaining - share_price, 2)
-                            bought = True
-                            break
-                    if not bought: break
-
-                df_sel["Stop"] = df_sel["Price"] - stop_mult * df_sel["ATR"]
-
-                total_invested = float(df_sel["Invested"].sum())
-                uninvested = round(float(inv_amount) - total_invested, 2)
-                actual_weight_total = total_invested / inv_amount if inv_amount > 0 else 0
-
-                st.write("### Portfolio Summary")
-                c1, c2, c3, c4 = st.columns(4)
-                c1.metric("Investment Budget", f"₹{inv_amount:,.0f}")
-                c2.metric("Actually Invested", f"₹{total_invested:,.2f}")
-                c3.metric("Amount Remaining", f"₹{uninvested:,.2f}")
-                c4.metric("Capital Deployed", f"{actual_weight_total * 100:.2f}%")
-
-                if uninvested > 0:
-                    st.warning(f"₹{uninvested:,.2f} could not buy another whole share. This is a share-unit constraint, not a cash buffer.")
-                else:
-                    st.success("100% of the investment budget is deployed into stocks.")
-
-                fig_pie = px.pie(df_sel[df_sel["Invested"] > 0], values="Invested", names="Stock", hole=0.45, title="Actual Portfolio Allocation")
-                fig_pie.update_layout(template="plotly_dark")
-                st.plotly_chart(fig_pie, use_container_width=True)
-
-                st.write("### Recommended Holdings")
-                # Ensures columns exist for display - FIX FOR KEYERROR
-                display_cols = ["Stock", "Sector", "Price", "Weight", "Shares", "Invested", "Stop", "Momentum", "3M %", "RSI", "Score"]
-                df_display = df_sel[[c for c in display_cols if c in df_sel.columns]].copy()
-                
-                df_display["Weight"] = (df_display["Invested"] / inv_amount * 100).round(2).astype(str) + "%"
-                for col in ["Price", "Invested", "Stop", "Momentum", "3M %", "RSI", "Score"]:
-                    if col in df_display.columns: df_display[col] = df_display[col].round(2)
-
-                st.dataframe(df_display, hide_index=True, use_container_width=True)
-                st.download_button("⬇️ Download Portfolio CSV", df_display.to_csv(index=False), file_name="khaata_portfolio.csv", mime="text/csv")
-
-                # Historical Risk Check
-                st.write("### Reality Check — Historical Risk")
-                try:
-                    nifty_df = yf.download("^NSEI", period="5y", interval="1d", progress=False, auto_adjust=True)
-                    if isinstance(nifty_df.columns, pd.MultiIndex): nifty_df.columns = nifty_df.columns.get_level_values(0)
-                    nifty_close = nifty_df["Close"].squeeze().dropna()
-
-                    selected_closes = {holding["Stock"]: p_data_local[holding["Stock"]]["Close"] for _, holding in df_sel.iterrows() if p_data_local.get(holding["Stock"]) is not None}
-                    p_closes = pd.DataFrame(selected_closes).dropna()
-                    
-                    if len(p_closes) > 63 and len(nifty_close) > 63:
-                        weights = df_sel.set_index("Stock")["Weight"]
-                        portfolio_returns = p_closes.pct_change().mul(weights, axis=1).sum(axis=1).dropna()
-                        common = pd.concat([portfolio_returns.rename("Portfolio"), nifty_close.pct_change().rename("Nifty")], axis=1, join="inner").dropna()
-
-                        if len(common) > 63:
-                            p_rets = common["Portfolio"]
-                            n_rets = common["Nifty"]
-                            cumulative = (1 + p_rets).cumprod()
-                            
-                            roll_1m = (cumulative / cumulative.shift(21) - 1).min()
-                            roll_3m = (cumulative / cumulative.shift(63) - 1).min()
-                            max_dd = calc_max_drawdown(p_rets)
-                            ann_vol = p_rets.std() * np.sqrt(252)
-                            nifty_variance = n_rets.var()
-                            beta = np.cov(p_rets, n_rets)[0, 1] / nifty_variance if nifty_variance > 0 else np.nan
-
-                            r1, r2, r3, r4, r5 = st.columns(5)
-                            r1.metric("Worst 1M", f"{roll_1m * 100:.1f}%", f"₹{roll_1m * total_invested:,.0f}")
-                            r2.metric("Worst 3M", f"{roll_3m * 100:.1f}%", f"₹{roll_3m * total_invested:,.0f}")
-                            r3.metric("Max Drawdown", f"{max_dd * 100:.1f}%", f"₹{max_dd * total_invested:,.0f}")
-                            r4.metric("Annualised Volatility", f"{ann_vol * 100:.1f}%")
-                            r5.metric("Beta vs Nifty", f"{beta:.2f}" if np.isfinite(beta) else "N/A")
-                            st.caption("Historical risk of today's selected stocks. This is not a return forecast.")
-                except Exception as e:
-                    st.warning(f"Could not calculate historical risk: {e}")
-
-                if st.button("📤 Send Portfolio Plan to Telegram", key="pb_telegram"):
-                    msg = f"<b>💼 Khaata Portfolio Plan</b>\nBudget: ₹{inv_amount:,.0f}\nInvested: ₹{total_invested:,.2f}\nRemaining: ₹{uninvested:,.2f}\nRisk: {risk}/10\nHorizon: {horizon}\n\n"
-                    for _, holding in df_sel.iterrows():
-                        if holding["Shares"] > 0:
-                            msg += f"• <b>{holding['Stock']}</b>: {holding['Shares']} shares @ ₹{holding['Price']:.2f} (Stop ₹{holding['Stop']:.2f})\n"
-                    success, err = send_telegram_message(tg_token, tg_chat_id, msg)
-                    if success: st.success("Portfolio plan sent to Telegram.")
-                    else: st.error(f"Telegram error: {err}")
-
-            except Exception as e:
-                st.error(f"❌ Failed to build portfolio: {e}")
-
-    # --- TAB 8: HOT THEMES ---
-    with tab_hot:
-        st.subheader("🔥 Hot Themes — Thematic Investment Intelligence")
-        st.caption("Curated theme research and scanner-linked market signals. Curated policy, market-cap and company mapping data are unverified estimates; verify from primary sources before acting.")
-
-        THEME_REGISTRY = {'Defence': {'aliases': ['defense', 'arms', 'military', 'aerospace', 'hal', 'bel'], 'last_reviewed': '2026-11-26', 'verified': False, 'global_universe': [{'name': 'Lockheed Martin', 'ticker': 'LMT', 'country': 'US', 'flag': '🇺🇸', 'market_cap_usd_bn': 115, 'thesis': 'F-35, missiles, space'}, {'name': 'RTX', 'ticker': 'RTX', 'country': 'US', 'flag': '🇺🇸', 'market_cap_usd_bn': 165, 'thesis': 'Air defence, missiles, aerospace'}, {'name': 'Northrop Grumman', 'ticker': 'NOC', 'country': 'US', 'flag': '🇺🇸', 'market_cap_usd_bn': 72, 'thesis': 'Strategic aircraft, space, systems'}, {'name': 'BAE Systems', 'ticker': 'BA.L', 'country': 'UK', 'flag': '🇬🇧', 'market_cap_usd_bn': 55, 'thesis': 'Aircraft, naval and electronic systems'}, {'name': 'Rheinmetall', 'ticker': 'RHM.DE', 'country': 'DE', 'flag': '🇩🇪', 'market_cap_usd_bn': 28, 'thesis': 'Land systems and ammunition'}, {'name': 'Hindustan Aeronautics', 'ticker': 'HAL.NS', 'country': 'IN', 'flag': '🇮🇳', 'market_cap_usd_bn': 38, 'thesis': 'Aircraft, helicopters, engines'}], 'india_direct': [{'name': 'HAL', 'ticker': 'HAL.NS', 'link': 'Aircraft mfg', 'reason': 'Tejas, helicopters, engines and aircraft upgrade programs'}, {'name': 'Bharat Electronics', 'ticker': 'BEL.NS', 'link': 'Defence electronics', 'reason': 'Radars, electronic warfare and communications'}, {'name': 'Bharat Dynamics', 'ticker': 'BDL.NS', 'link': 'Missiles', 'reason': 'Guided missiles and defence weapon systems'}, {'name': 'Mazagon Dock', 'ticker': 'MAZDOCK.NS', 'link': 'Naval shipbuilding', 'reason': 'Submarines and warship construction'}, {'name': 'Solar Industries', 'ticker': 'SOLARINDS.NS', 'link': 'Energetics', 'reason': 'Industrial explosives and defence energetics'}], 'india_indirect': [{'name': 'Data Patterns', 'ticker': 'DATAPATTNS.NS', 'link_type': 'Avionics and radar', 'reason': 'Radar, electronic warfare and aerospace subsystems'}, {'name': 'Apollo Micro Systems', 'ticker': 'APOLLO.NS', 'link_type': 'Embedded systems', 'reason': 'Embedded electronics for defence platforms'}, {'name': 'Astra Microwave', 'ticker': 'ASTRAMICRO.NS', 'link_type': 'RF/microwave', 'reason': 'RF, radar and microwave modules'}, {'name': 'MTAR Technologies', 'ticker': 'MTARTECH.NS', 'link_type': 'Precision engineering', 'reason': 'High precision components for strategic sectors'}], 'policy_kpis': [{'label': 'FY27 defence allocation (budget estimate)', 'value': '~₹6.8 lakh Cr', 'as_of': 'FY27 budget estimate; verify'}, {'label': 'FY26 defence exports', 'value': '~₹38,000 Cr', 'as_of': 'FY26 estimate; verify'}, {'label': 'Export ambition', 'value': '₹50,000 Cr', 'as_of': 'Policy target; verify'}, {'label': 'Indigenisation lists', 'value': '5,000+ items', 'as_of': 'Public policy tally; verify'}], 'policy_timeline': [{'year': 2020, 'event': 'Defence production reforms and higher FDI route announced'}, {'year': 2021, 'event': 'Positive indigenisation lists expanded'}, {'year': 2023, 'event': 'Defence exports and domestic procurement emphasis increased'}, {'year': 2025, 'event': 'Additional indigenisation and procurement initiatives'}, {'year': 2026, 'event': 'FY27 budget and export figures require primary-source confirmation'}], 'risks': [{'risk': 'Program execution and engine supply delays', 'likelihood': 3, 'impact': 5, 'category': 'Execution'}, {'risk': 'Procurement or budget slippage', 'likelihood': 2, 'impact': 4, 'category': 'Policy'}, {'risk': 'Export approvals and customer concentration', 'likelihood': 3, 'impact': 3, 'category': 'Regulatory'}, {'risk': 'Valuation and order conversion risk', 'likelihood': 4, 'impact': 4, 'category': 'Valuation'}, {'risk': 'Geopolitical cycle changes', 'likelihood': 2, 'impact': 4, 'category': 'Macro'}], 'watchlist': [{'metric': 'Defence capital outlay', 'current': 'FY27 budget figure—verify', 'threshold': 'Material reduction vs budget', 'source': 'Ministry of Defence / Union Budget', 'frequency': 'Annual'}, {'metric': 'Defence exports', 'current': 'Latest FY figure—verify', 'threshold': 'Below trend or target', 'source': 'MoD / PIB', 'frequency': 'Annual'}, {'metric': 'HAL order book', 'current': 'Company-reported—verify', 'threshold': 'Order book/annual sales below 3x', 'source': 'HAL filings', 'frequency': 'Quarterly'}, {'metric': 'BEL order inflow', 'current': 'Company-reported—verify', 'threshold': 'Inflow below revenue run-rate', 'source': 'BEL filings', 'frequency': 'Quarterly'}], 'source_urls': ['https://www.indiabudget.gov.in/', 'https://www.ibef.org/industry/defence-manufacturing']}, 'Semiconductors': {'aliases': ['chips', 'chipmaking', 'semis', 'fabs', 'silicon'], 'last_reviewed': '2026-11-26', 'verified': False, 'global_universe': [{'name': 'NVIDIA', 'ticker': 'NVDA', 'country': 'US', 'flag': '🇺🇸', 'market_cap_usd_bn': 4500, 'thesis': 'AI accelerators and networking'}, {'name': 'TSMC', 'ticker': 'TSM', 'country': 'TW', 'flag': '🇹🇼', 'market_cap_usd_bn': 1500, 'thesis': 'Leading-edge foundry capacity'}, {'name': 'ASML', 'ticker': 'ASML', 'country': 'NL', 'flag': '🇳🇱', 'market_cap_usd_bn': 450, 'thesis': 'Lithography equipment bottleneck'}, {'name': 'Broadcom', 'ticker': 'AVGO', 'country': 'US', 'flag': '🇺🇸', 'market_cap_usd_bn': 1300, 'thesis': 'Custom silicon and networking'}, {'name': 'AMD', 'ticker': 'AMD', 'country': 'US', 'flag': '🇺🇸', 'market_cap_usd_bn': 350, 'thesis': 'CPU and AI accelerator competition'}, {'name': 'Samsung Electronics', 'ticker': '005930.KS', 'country': 'KR', 'flag': '🇰🇷', 'market_cap_usd_bn': 350, 'thesis': 'Memory, foundry and device ecosystem'}], 'india_direct': [{'name': 'Tata Elxsi', 'ticker': 'TATAELXSI.NS', 'link': 'Listed engineering proxy', 'reason': 'Tata Electronics is unlisted; Tata Elxsi is a separate listed engineering company'}, {'name': 'CG Power', 'ticker': 'CGPOWER.NS', 'link': 'OSAT / semiconductor JV', 'reason': 'Semiconductor packaging and test ecosystem investment'}, {'name': 'Kaynes Technology', 'ticker': 'KAYNES.NS', 'link': 'EMS / OSAT', 'reason': 'Electronics manufacturing and semiconductor packaging plans'}, {'name': 'SPEL Semiconductor', 'ticker': 'SPEL.NS', 'link': 'Packaging and assembly', 'reason': 'Indian semiconductor assembly and packaging exposure'}, {'name': 'MosChip Technologies', 'ticker': 'MOSCHIP.NS', 'link': 'Design services', 'reason': 'Semiconductor design and engineering services'}], 'india_indirect': [{'name': 'HCL Technologies', 'ticker': 'HCLTECH.NS', 'link_type': 'Chip design services', 'reason': 'Engineering and semiconductor design capabilities'}, {'name': 'Tata Elxsi', 'ticker': 'TATAELXSI.NS', 'link_type': 'Embedded/automotive design', 'reason': 'Embedded software and silicon-adjacent engineering'}, {'name': 'L&T', 'ticker': 'LT.NS', 'link_type': 'Infrastructure and engineering', 'reason': 'Industrial construction and technology project execution'}, {'name': 'Dixon Technologies', 'ticker': 'DIXON.NS', 'link_type': 'Electronics manufacturing', 'reason': 'Device assembly demand and electronics supply chain'}], 'policy_kpis': [{'label': 'India Semiconductor Mission', 'value': '₹76,000 Cr incentive envelope', 'as_of': 'Program announced; verify utilization'}, {'label': 'Approved projects', 'value': 'Multiple fab / ATMP projects', 'as_of': 'Nov 2026; project status verify'}, {'label': 'Global AI chip demand', 'value': 'Structural growth; cycle-sensitive', 'as_of': 'Nov 2026 estimate'}, {'label': 'India import dependence', 'value': 'High in advanced chips', 'as_of': 'Industry overview; verify'}], 'policy_timeline': [{'year': 2021, 'event': 'India Semiconductor Mission and incentive framework announced'}, {'year': 2022, 'event': 'Design-linked incentive and ecosystem programs progressed'}, {'year': 2023, 'event': 'Semiconductor project approvals and ecosystem commitments'}, {'year': 2024, 'event': 'Additional fab and ATMP project approvals announced'}, {'year': 2026, 'event': 'Construction, commissioning and yield milestones are key monitorables'}], 'risks': [{'risk': 'Fab / OSAT execution delays', 'likelihood': 4, 'impact': 5, 'category': 'Execution'}, {'risk': 'Semiconductor inventory cycle downturn', 'likelihood': 3, 'impact': 4, 'category': 'Cycle'}, {'risk': 'Technology and talent gaps', 'likelihood': 3, 'impact': 4, 'category': 'Technology'}, {'risk': 'High capital intensity / funding risk', 'likelihood': 4, 'impact': 5, 'category': 'Finance'}, {'risk': 'Export controls and geopolitical disruption', 'likelihood': 3, 'impact': 5, 'category': 'Geopolitical'}], 'watchlist': [{'metric': 'Project commissioning milestones', 'current': 'Project-specific; verify', 'threshold': 'Delay >2 quarters', 'source': 'Company / ISM announcements', 'frequency': 'Quarterly'}, {'metric': 'OSAT utilization and customer wins', 'current': 'Company disclosures', 'threshold': 'Utilization below 60% after ramp', 'source': 'Company filings', 'frequency': 'Quarterly'}, {'metric': 'DLI design wins', 'current': 'Latest disclosed count', 'threshold': 'Slower design-win conversion', 'source': 'MeitY / ISM', 'frequency': 'Quarterly'}, {'metric': 'Capex funding and cash flow', 'current': 'Project disclosures', 'threshold': 'Funding gap or cost overrun', 'source': 'Company filings', 'frequency': 'Quarterly'}], 'source_urls': ['https://www.meity.gov.in/', 'https://www.semiconductors.org/']}, 'Data Centers': {'aliases': ['datacenter', 'cloud infrastructure', 'hyperscale', 'colocation', 'ai compute'], 'last_reviewed': '2026-11-26', 'verified': False, 'global_universe': [{'name': 'Equinix', 'ticker': 'EQIX', 'country': 'US', 'flag': '🇺🇸', 'market_cap_usd_bn': 90, 'thesis': 'Global colocation and interconnection'}, {'name': 'Digital Realty', 'ticker': 'DLR', 'country': 'US', 'flag': '🇺🇸', 'market_cap_usd_bn': 65, 'thesis': 'Hyperscale and enterprise data centers'}, {'name': 'Vertiv', 'ticker': 'VRT', 'country': 'US', 'flag': '🇺🇸', 'market_cap_usd_bn': 100, 'thesis': 'Power and cooling infrastructure'}, {'name': 'Schneider Electric', 'ticker': 'SU.PA', 'country': 'FR', 'flag': '🇫🇷', 'market_cap_usd_bn': 150, 'thesis': 'Electrical distribution and data-center efficiency'}, {'name': 'NVIDIA', 'ticker': 'NVDA', 'country': 'US', 'flag': '🇺🇸', 'market_cap_usd_bn': 4500, 'thesis': 'AI compute platform demand'}, {'name': 'Microsoft', 'ticker': 'MSFT', 'country': 'US', 'flag': '🇺🇸', 'market_cap_usd_bn': 4000, 'thesis': 'Cloud and AI infrastructure capex'}], 'india_direct': [{'name': 'Anant Raj', 'ticker': 'ANANTRAJ.NS', 'link': 'Data-center development', 'reason': 'Developing data-center infrastructure and capacity'}, {'name': 'Netweb Technologies', 'ticker': 'NETWEB.NS', 'link': 'Servers / HPC', 'reason': 'High-performance computing and AI server systems'}, {'name': 'Tata Communications', 'ticker': 'TATACOMM.NS', 'link': 'Connectivity / cloud', 'reason': 'Network, cloud and data-center services ecosystem'}, {'name': 'Techno Electric', 'ticker': 'TECHNOE.NS', 'link': 'Data-center projects', 'reason': 'Power infrastructure and data-center project exposure'}], 'india_indirect': [{'name': 'Larsen & Toubro', 'ticker': 'LT.NS', 'link_type': 'EPC and power systems', 'reason': 'Construction and electrical infrastructure for facilities'}, {'name': 'KEI Industries', 'ticker': 'KEI.NS', 'link_type': 'Cables', 'reason': 'Power and connectivity cable demand'}, {'name': 'Cummins India', 'ticker': 'CUMMINSIND.NS', 'link_type': 'Backup power', 'reason': 'Generator and power reliability systems'}, {'name': 'Blue Star', 'ticker': 'BLUESTARCO.NS', 'link_type': 'Cooling / HVAC', 'reason': 'Cooling systems and HVAC infrastructure'}], 'policy_kpis': [{'label': 'India data-center capacity', 'value': 'Multi-GW pipeline; verify', 'as_of': 'Nov 2026 estimate'}, {'label': 'AI / cloud demand', 'value': 'Strong structural driver', 'as_of': 'Industry outlook; verify'}, {'label': 'Power availability', 'value': 'Location-specific constraint', 'as_of': 'Current project diligence'}, {'label': 'Renewable procurement', 'value': 'Growing priority', 'as_of': 'Industry trend; verify'}], 'policy_timeline': [{'year': 2020, 'event': 'Cloud adoption and digital infrastructure investment accelerated'}, {'year': 2022, 'event': 'Data-center policies expanded across Indian states'}, {'year': 2023, 'event': 'AI workloads increased demand for high-density compute'}, {'year': 2024, 'event': 'Hyperscaler and domestic operator capacity announcements grew'}, {'year': 2026, 'event': 'Power, land, connectivity and utilization determine project economics'}], 'risks': [{'risk': 'Grid and power procurement constraints', 'likelihood': 4, 'impact': 5, 'category': 'Infrastructure'}, {'risk': 'Capex overrun and commissioning delays', 'likelihood': 3, 'impact': 4, 'category': 'Execution'}, {'risk': 'Utilization ramp slower than expected', 'likelihood': 3, 'impact': 4, 'category': 'Demand'}, {'risk': 'Cooling / water / environmental constraints', 'likelihood': 3, 'impact': 4, 'category': 'Sustainability'}, {'risk': 'Valuation and customer concentration', 'likelihood': 3, 'impact': 4, 'category': 'Valuation'}], 'watchlist': [{'metric': 'Capacity commissioned', 'current': 'Operator-reported; verify', 'threshold': 'Commissioning slips >2 quarters', 'source': 'Operator / company filings', 'frequency': 'Quarterly'}, {'metric': 'Utilization / contracted capacity', 'current': 'Not consistently disclosed', 'threshold': 'Ramp below plan', 'source': 'Company filings', 'frequency': 'Quarterly'}, {'metric': 'Power cost and availability', 'current': 'Site-specific', 'threshold': 'Power cost materially above underwriting', 'source': 'Operator / state utilities', 'frequency': 'Quarterly'}, {'metric': 'Net debt and capex', 'current': 'Company reported', 'threshold': 'Debt rises faster than contracted capacity', 'source': 'Company filings', 'frequency': 'Quarterly'}], 'source_urls': ['https://www.meity.gov.in/', 'https://www.datacenterdynamics.com/']}, 'Pharma & CDMO': {'aliases': ['pharmaceuticals', 'drug makers', 'cdmo', 'contract manufacturing', 'api'], 'last_reviewed': '2026-11-26', 'verified': False, 'global_universe': [{'name': 'Eli Lilly', 'ticker': 'LLY', 'country': 'US', 'flag': '🇺🇸', 'market_cap_usd_bn': 900, 'thesis': 'Metabolic and specialty medicines'}, {'name': 'Novo Nordisk', 'ticker': 'NVO', 'country': 'DK', 'flag': '🇩🇰', 'market_cap_usd_bn': 400, 'thesis': 'GLP-1 and diabetes franchise'}, {'name': 'Lonza', 'ticker': 'LONN.SW', 'country': 'CH', 'flag': '🇨🇭', 'market_cap_usd_bn': 60, 'thesis': 'Biologics and contract development manufacturing'}, {'name': 'Merck', 'ticker': 'MRK', 'country': 'US', 'flag': '🇺🇸', 'market_cap_usd_bn': 250, 'thesis': 'Oncology and pharmaceutical pipeline'}, {'name': 'Thermo Fisher', 'ticker': 'TMO', 'country': 'US', 'flag': '🇺🇸', 'market_cap_usd_bn': 200, 'thesis': 'Life-science tools and services'}, {'name': 'WuXi Biologics', 'ticker': '2269.HK', 'country': 'HK', 'flag': '🇭🇰', 'market_cap_usd_bn': 25, 'thesis': 'Biologics CDMO scale and services'}], 'india_direct': [{'name': 'Syngene International', 'ticker': 'SYNGENE.NS', 'link': 'CRDMO', 'reason': 'Research, development and manufacturing services'}, {'name': "Divi's Laboratories", 'ticker': 'DIVISLAB.NS', 'link': 'API / custom synthesis', 'reason': 'Custom synthesis and API production'}, {'name': 'Sai Life Sciences', 'ticker': 'SAILIFE.NS', 'link': 'CRDMO', 'reason': 'Discovery, development and manufacturing services'}, {'name': 'Cipla', 'ticker': 'CIPLA.NS', 'link': 'Pharma', 'reason': 'Respiratory and complex generics portfolio'}, {'name': "Dr. Reddy's Laboratories", 'ticker': 'DRREDDY.NS', 'link': 'Pharma', 'reason': 'Generics, APIs and specialty products'}], 'india_indirect': [{'name': 'Laurus Labs', 'ticker': 'LAURUSLABS.NS', 'link_type': 'API / CDMO', 'reason': 'API, formulation and development manufacturing'}, {'name': 'Cohance Lifesciences', 'ticker': 'COHANCE.NS', 'link_type': 'Specialty ingredients', 'reason': 'Pharma and specialty ingredient manufacturing'}, {'name': 'Gland Pharma', 'ticker': 'GLAND.NS', 'link_type': 'Injectables', 'reason': 'Sterile injectable manufacturing scale'}, {'name': 'Aurobindo Pharma', 'ticker': 'AUROPHARMA.NS', 'link_type': 'Generics / API', 'reason': 'Vertical integration and global generic supply'}], 'policy_kpis': [{'label': 'Indian pharma exports', 'value': '~$27B annual scale', 'as_of': 'Recent FY benchmark; verify'}, {'label': 'PLI pharma scheme', 'value': '₹15,000 Cr outlay', 'as_of': 'Scheme allocation; verify'}, {'label': 'CDMO demand', 'value': 'Outsourcing / China+1', 'as_of': 'Industry trend'}, {'label': 'Quality compliance', 'value': 'USFDA / EU GMP critical', 'as_of': 'Ongoing inspections'}], 'policy_timeline': [{'year': 2020, 'event': 'Pharma PLI schemes announced for domestic manufacturing'}, {'year': 2021, 'event': 'PLI implementation and eligible product investments progressed'}, {'year': 2022, 'event': 'Global supply-chain diversification boosted outsourcing interest'}, {'year': 2024, 'event': 'Quality upgrades and specialty manufacturing remained sector focus'}, {'year': 2026, 'event': 'CDMO capacity utilization, customer wins and compliance are key'}], 'risks': [{'risk': 'Regulatory warning letters / observations', 'likelihood': 3, 'impact': 5, 'category': 'Regulatory'}, {'risk': 'Customer program cancellations', 'likelihood': 3, 'impact': 4, 'category': 'Demand'}, {'risk': 'Pricing pressure in generics', 'likelihood': 4, 'impact': 3, 'category': 'Competition'}, {'risk': 'R&D and facility ramp underperformance', 'likelihood': 3, 'impact': 4, 'category': 'Execution'}, {'risk': 'Currency and export-market exposure', 'likelihood': 3, 'impact': 3, 'category': 'Macro'}], 'watchlist': [{'metric': 'CDMO order book / client wins', 'current': 'Company disclosure', 'threshold': 'Two quarters of weak growth', 'source': 'Company filings / calls', 'frequency': 'Quarterly'}, {'metric': 'Facility utilization', 'current': 'Company reported', 'threshold': 'Below 65% at mature facilities', 'source': 'Company filings', 'frequency': 'Quarterly'}, {'metric': 'Regulatory inspections', 'current': 'Inspection status varies', 'threshold': 'Major warning / import restriction', 'source': 'USFDA / regulators', 'frequency': 'Event-driven'}, {'metric': 'Export revenue and margins', 'current': 'Company reported', 'threshold': 'Margin contraction >300 bps', 'source': 'Company filings', 'frequency': 'Quarterly'}], 'source_urls': ['https://www.pharmaceuticals.gov.in/', 'https://www.ibef.org/industry/pharmaceutical-india']}, 'Power & Energy Transition': {'aliases': ['renewables', 'solar', 'wind', 'grid', 'energy transition'], 'last_reviewed': '2026-11-26', 'verified': False, 'global_universe': [{'name': 'NextEra Energy', 'ticker': 'NEE', 'country': 'US', 'flag': '🇺🇸', 'market_cap_usd_bn': 150, 'thesis': 'Renewable generation and regulated utility'}, {'name': 'GE Vernova', 'ticker': 'GEV', 'country': 'US', 'flag': '🇺🇸', 'market_cap_usd_bn': 120, 'thesis': 'Grid, wind and power equipment'}, {'name': 'Siemens Energy', 'ticker': 'ENR.DE', 'country': 'DE', 'flag': '🇩🇪', 'market_cap_usd_bn': 80, 'thesis': 'Grid technology and generation systems'}, {'name': 'Enphase Energy', 'ticker': 'ENPH', 'country': 'US', 'flag': '🇺🇸', 'market_cap_usd_bn': 15, 'thesis': 'Solar inverter and energy management'}, {'name': 'Iberdrola', 'ticker': 'IBE.MC', 'country': 'ES', 'flag': '🇪🇸', 'market_cap_usd_bn': 100, 'thesis': 'Renewables and regulated networks'}, {'name': 'BYD', 'ticker': '1211.HK', 'country': 'CN', 'flag': '🇨🇳', 'market_cap_usd_bn': 120, 'thesis': 'EVs, batteries and electrification'}], 'india_direct': [{'name': 'Adani Green Energy', 'ticker': 'ADANIGREEN.NS', 'link': 'Renewable generation', 'reason': 'Utility-scale solar, wind and hybrid projects'}, {'name': 'NTPC', 'ticker': 'NTPC.NS', 'link': 'Power generation / renewables', 'reason': 'Large power base and renewable capacity expansion'}, {'name': 'Tata Power', 'ticker': 'TATAPOWER.NS', 'link': 'Integrated power / solar', 'reason': 'Renewables, distribution, solar and charging'}, {'name': 'Suzlon Energy', 'ticker': 'SUZLON.NS', 'link': 'Wind equipment', 'reason': 'Wind turbine manufacturing and service'}, {'name': 'JSW Energy', 'ticker': 'JSWENERGY.NS', 'link': 'Power / storage', 'reason': 'Generation, renewables and storage pipeline'}], 'india_indirect': [{'name': 'Power Grid Corporation', 'ticker': 'POWERGRID.NS', 'link_type': 'Transmission', 'reason': 'Grid transmission capex and renewable integration'}, {'name': 'BHEL', 'ticker': 'BHEL.NS', 'link_type': 'Power equipment', 'reason': 'Generation equipment and grid-related engineering'}, {'name': 'Waaree Energies', 'ticker': 'WAAREEENER.NS', 'link_type': 'Solar modules', 'reason': 'Solar module manufacturing and supply chain'}, {'name': 'INOX Wind', 'ticker': 'INOXWIND.NS', 'link_type': 'Wind equipment', 'reason': 'Wind turbine supply, installation and service'}], 'policy_kpis': [{'label': 'Renewable capacity target', 'value': '500 GW non-fossil by 2030', 'as_of': 'National target; verify progress'}, {'label': 'Solar capacity additions', 'value': 'Annual record additions expected', 'as_of': '2026 estimate; verify'}, {'label': 'Grid capex', 'value': 'Multi-year expansion', 'as_of': 'Plan / project pipeline'}, {'label': 'Storage requirement', 'value': 'Growing with renewables', 'as_of': 'Industry outlook'}], 'policy_timeline': [{'year': 2015, 'event': 'Renewable energy targets and solar mission expanded'}, {'year': 2021, 'event': 'Updated climate and non-fossil capacity commitments'}, {'year': 2022, 'event': 'Green hydrogen mission and transition programs advanced'}, {'year': 2023, 'event': 'Renewable bidding and transmission expansion continued'}, {'year': 2026, 'event': 'Grid, storage, execution and power offtake shape returns'}], 'risks': [{'risk': 'Grid curtailment and transmission bottlenecks', 'likelihood': 3, 'impact': 4, 'category': 'Infrastructure'}, {'risk': 'Tariff / tender changes', 'likelihood': 3, 'impact': 4, 'category': 'Policy'}, {'risk': 'High interest rates and project financing', 'likelihood': 3, 'impact': 5, 'category': 'Finance'}, {'risk': 'Equipment pricing and supply-chain pressure', 'likelihood': 3, 'impact': 3, 'category': 'Competition'}, {'risk': 'Weather and resource variability', 'likelihood': 3, 'impact': 3, 'category': 'Operating'}], 'watchlist': [{'metric': 'Renewable capacity commissioning', 'current': 'Latest MNRE data—verify', 'threshold': 'Commissioning below plan by >10%', 'source': 'MNRE / company filings', 'frequency': 'Monthly / quarterly'}, {'metric': 'Order book and tender wins', 'current': 'Company disclosed', 'threshold': 'Order inflow below revenue', 'source': 'Company filings', 'frequency': 'Quarterly'}, {'metric': 'Receivables / payment cycle', 'current': 'Company reported', 'threshold': 'Receivable days rise materially', 'source': 'Company filings', 'frequency': 'Quarterly'}, {'metric': 'Debt and project returns', 'current': 'Company reported', 'threshold': 'Net debt/EBITDA exceeds plan', 'source': 'Company filings', 'frequency': 'Quarterly'}], 'source_urls': ['https://mnre.gov.in/', 'https://www.cea.nic.in/']}, 'Capital Markets & Financials': {'aliases': ['banks', 'financial services', 'broking', 'insurance', 'capital markets'], 'last_reviewed': '2026-11-26', 'verified': False, 'global_universe': [{'name': 'JPMorgan Chase', 'ticker': 'JPM', 'country': 'US', 'flag': '🇺🇸', 'market_cap_usd_bn': 800, 'thesis': 'Universal banking and capital markets'}, {'name': 'Goldman Sachs', 'ticker': 'GS', 'country': 'US', 'flag': '🇺🇸', 'market_cap_usd_bn': 200, 'thesis': 'Investment banking and trading'}, {'name': 'BlackRock', 'ticker': 'BLK', 'country': 'US', 'flag': '🇺🇸', 'market_cap_usd_bn': 150, 'thesis': 'Asset management and ETF flows'}, {'name': 'Visa', 'ticker': 'V', 'country': 'US', 'flag': '🇺🇸', 'market_cap_usd_bn': 700, 'thesis': 'Payments network and transaction growth'}, {'name': 'London Stock Exchange Group', 'ticker': 'LSEG.L', 'country': 'UK', 'flag': '🇬🇧', 'market_cap_usd_bn': 60, 'thesis': 'Market data, analytics and exchange services'}, {'name': 'CME Group', 'ticker': 'CME', 'country': 'US', 'flag': '🇺🇸', 'market_cap_usd_bn': 100, 'thesis': 'Derivatives and clearing'}], 'india_direct': [{'name': 'BSE', 'ticker': 'BSE.NS', 'link': 'Exchange', 'reason': 'Cash, derivatives and listing activity'}, {'name': 'NSE (unlisted proxy: N/A)', 'ticker': 'BSE.NS', 'link': 'Listed exchange proxy', 'reason': 'NSE is unlisted; BSE provides listed exchange exposure'}, {'name': 'Angel One', 'ticker': 'ANGELONE.NS', 'link': 'Retail broking', 'reason': 'Active retail participation and trading volumes'}, {'name': 'ICICI Securities (delisted; use ICICI Bank)', 'ticker': 'ICICIBANK.NS', 'link': 'Bank / financial services proxy', 'reason': 'ICICI Securities delisted; bank group proxy used'}, {'name': 'HDFC Bank', 'ticker': 'HDFCBANK.NS', 'link': 'Banking', 'reason': 'Deposit franchise, credit growth and financial ecosystem'}], 'india_indirect': [{'name': 'CAMS', 'ticker': 'CAMS.NS', 'link_type': 'Mutual fund services', 'reason': 'Asset servicing and fund industry infrastructure'}, {'name': 'KFin Technologies', 'ticker': 'KFINTECH.NS', 'link_type': 'Registrar / fund services', 'reason': 'Issuer, mutual fund and investor servicing'}, {'name': 'CDSL', 'ticker': 'CDSL.NS', 'link_type': 'Depository', 'reason': 'Demat accounts and securities settlement ecosystem'}, {'name': 'CRISIL', 'ticker': 'CRISIL.NS', 'link_type': 'Ratings / analytics', 'reason': 'Credit ratings, research and analytics'}], 'policy_kpis': [{'label': 'Demat accounts', 'value': 'Record scale; latest figure verify', 'as_of': '2026 estimate'}, {'label': 'Mutual fund AUM', 'value': 'Large and growing base; verify', 'as_of': 'Latest AMFI data'}, {'label': 'Exchange turnover', 'value': 'Cycle-dependent', 'as_of': 'Latest exchange data'}, {'label': 'Bank credit growth', 'value': 'Monitor against deposits', 'as_of': 'Latest RBI data'}], 'policy_timeline': [{'year': 2020, 'event': 'Digital finance and market participation accelerated'}, {'year': 2021, 'event': 'Retail accounts and market activity expanded'}, {'year': 2022, 'event': 'RBI digital payments and regulatory framework evolved'}, {'year': 2024, 'event': 'Market infrastructure, investor protection and derivatives rules updated'}, {'year': 2026, 'event': 'Turnover, AUM, credit, fee yields and regulation drive sector outlook'}], 'risks': [{'risk': 'Trading activity normalizes after high volumes', 'likelihood': 4, 'impact': 4, 'category': 'Cycle'}, {'risk': 'Regulatory restrictions on derivatives / fees', 'likelihood': 3, 'impact': 4, 'category': 'Regulatory'}, {'risk': 'Credit stress and asset quality deterioration', 'likelihood': 3, 'impact': 5, 'category': 'Credit'}, {'risk': 'Deposit competition and margin compression', 'likelihood': 4, 'impact': 4, 'category': 'Banking'}, {'risk': 'Market drawdown reduces AUM and flows', 'likelihood': 3, 'impact': 4, 'category': 'Market'}], 'watchlist': [{'metric': 'Exchange turnover / volumes', 'current': 'Latest exchange data—verify', 'threshold': '3-month average falls >20% YoY', 'source': 'BSE / NSE', 'frequency': 'Monthly'}, {'metric': 'Mutual fund net flows and AUM', 'current': 'AMFI monthly report', 'threshold': 'Two months of net outflows', 'source': 'AMFI', 'frequency': 'Monthly'}, {'metric': 'Bank NIM and credit growth', 'current': 'Quarterly disclosures', 'threshold': 'NIM down >50 bps or credit quality weakens', 'source': 'Bank filings / RBI', 'frequency': 'Quarterly'}, {'metric': 'Regulatory actions', 'current': 'Monitor circulars', 'threshold': 'Material restriction on core revenue', 'source': 'SEBI / RBI', 'frequency': 'Event-driven'}], 'source_urls': ['https://www.sebi.gov.in/', 'https://www.amfiindia.com/']}, 'Manufacturing & Import Substitution': {'aliases': ['make in india', 'local manufacturing', 'p li', 'indigenisation', 'import substitution'], 'last_reviewed': '2026-11-26', 'verified': False, 'global_universe': [{'name': 'Siemens', 'ticker': 'SIE.DE', 'country': 'DE', 'flag': '🇩🇪', 'market_cap_usd_bn': 200, 'thesis': 'Industrial automation and electrification'}, {'name': 'Honeywell', 'ticker': 'HON', 'country': 'US', 'flag': '🇺🇸', 'market_cap_usd_bn': 150, 'thesis': 'Automation, aerospace and industrial systems'}, {'name': 'Schneider Electric', 'ticker': 'SU.PA', 'country': 'FR', 'flag': '🇫🇷', 'market_cap_usd_bn': 150, 'thesis': 'Automation and energy management'}, {'name': 'ABB', 'ticker': 'ABB', 'country': 'CH', 'flag': '🇨🇭', 'market_cap_usd_bn': 120, 'thesis': 'Robotics, electrification and automation'}, {'name': 'CATL', 'ticker': '300750.SZ', 'country': 'CN', 'flag': '🇨🇳', 'market_cap_usd_bn': 150, 'thesis': 'Battery manufacturing scale'}, {'name': 'Toyota', 'ticker': '7203.T', 'country': 'JP', 'flag': '🇯🇵', 'market_cap_usd_bn': 300, 'thesis': 'Automotive manufacturing and supply chain'}], 'india_direct': [{'name': 'Bharat Forge', 'ticker': 'BHARATFORG.NS', 'link': 'Forging / engineering', 'reason': 'Precision forgings and industrial / mobility components'}, {'name': 'Dixon Technologies', 'ticker': 'DIXON.NS', 'link': 'Electronics manufacturing', 'reason': 'EMS scale, customer programs and localization'}, {'name': 'Kaynes Technology', 'ticker': 'KAYNES.NS', 'link': 'EMS / advanced manufacturing', 'reason': 'Electronics manufacturing and higher-value systems'}, {'name': 'Amber Enterprises', 'ticker': 'AMBER.NS', 'link': 'Components / electronics', 'reason': 'AC components and electronics manufacturing'}, {'name': 'Hindustan Zinc', 'ticker': 'HINDZINC.NS', 'link': 'Domestic metals supply', 'reason': 'Domestic zinc and silver production / import replacement'}], 'india_indirect': [{'name': 'Larsen & Toubro', 'ticker': 'LT.NS', 'link_type': 'Industrial EPC', 'reason': 'Factories, infrastructure and industrial project execution'}, {'name': 'Cummins India', 'ticker': 'CUMMINSIND.NS', 'link_type': 'Power equipment', 'reason': 'Engine and power systems manufacturing'}, {'name': 'Polycab India', 'ticker': 'POLYCAB.NS', 'link_type': 'Electrical products', 'reason': 'Cables and wires for industrial capex'}, {'name': 'Motherson', 'ticker': 'MOTHERSON.NS', 'link_type': 'Auto components', 'reason': 'Globalized automotive component manufacturing footprint'}], 'policy_kpis': [{'label': 'Manufacturing share of GDP', 'value': 'Target ~25%; current below target', 'as_of': 'Policy ambition; verify'}, {'label': 'PLI schemes', 'value': 'Multiple sectors / schemes', 'as_of': 'Scheme status varies'}, {'label': 'Electronics exports', 'value': 'Growing rapidly; verify latest', 'as_of': 'FY26/FY27 estimate'}, {'label': 'Import dependence', 'value': 'Sector-specific; monitor', 'as_of': 'Trade data'}], 'policy_timeline': [{'year': 2014, 'event': 'Make in India initiative launched'}, {'year': 2020, 'event': 'Production-linked incentive schemes introduced across sectors'}, {'year': 2021, 'event': 'PLI programs and domestic manufacturing incentives expanded'}, {'year': 2023, 'event': 'Electronics, mobility and industrial supply-chain investments grew'}, {'year': 2026, 'event': 'Localization, export competitiveness and execution remain key measures'}], 'risks': [{'risk': 'Policy incentives change or lapse', 'likelihood': 3, 'impact': 4, 'category': 'Policy'}, {'risk': 'Imported input dependence persists', 'likelihood': 4, 'impact': 4, 'category': 'Supply chain'}, {'risk': 'Low margins / intense EMS competition', 'likelihood': 4, 'impact': 4, 'category': 'Competition'}, {'risk': 'Customer concentration and program volatility', 'likelihood': 3, 'impact': 4, 'category': 'Demand'}, {'risk': 'Capex and working-capital strain', 'likelihood': 3, 'impact': 5, 'category': 'Finance'}], 'watchlist': [{'metric': 'Domestic value-add / localization', 'current': 'Company and sector disclosures', 'threshold': 'Localization progress stalls', 'source': 'Company filings / industry bodies', 'frequency': 'Annual / quarterly'}, {'metric': 'PLI incentive receipts', 'current': 'Scheme-specific disclosures', 'threshold': 'Eligibility or payout delay', 'source': 'Ministry / company filings', 'frequency': 'Quarterly'}, {'metric': 'Order book and capacity utilization', 'current': 'Company reported', 'threshold': 'Utilization below 65% or order weakness', 'source': 'Company filings', 'frequency': 'Quarterly'}, {'metric': 'Working capital / cash conversion', 'current': 'Company reported', 'threshold': 'Receivable days increase >20% YoY', 'source': 'Company filings', 'frequency': 'Quarterly'}], 'source_urls': ['https://www.makeinindia.com/', 'https://www.investindia.gov.in/']}}
-
-        theme_names = list(THEME_REGISTRY.keys())
-        theme_labels = ["🛡️ Defence", "💻 Semiconductors", "🖥️ Data Centers", "💊 Pharma & CDMO", "⚡ Power & Energy Transition", "🏦 Capital Markets & Financials", "🏭 Manufacturing & Import Substitution"]
-        label_to_theme = dict(zip(theme_labels, theme_names))
-        selected_label = st.radio("Choose theme", theme_labels, horizontal=True, key="hot_theme_choice")
-        selected_theme = label_to_theme[selected_label]
-        theme = THEME_REGISTRY[selected_theme]
-
-        # Theme-level scanner metrics from stocks available in the existing scan.
-        direct_symbols = [x["ticker"].replace(".NS", "") for x in theme["india_direct"]]
-        indirect_symbols = [x["ticker"].replace(".NS", "") for x in theme["india_indirect"]]
-        all_theme_symbols = list(dict.fromkeys(direct_symbols + indirect_symbols))
-        theme_df = df[df["Stock"].isin(all_theme_symbols)].copy()
-        available = len(theme_df)
-        avg_mom = float(theme_df["Momentum"].mean()) if available else np.nan
-        avg_1m = float(theme_df["1M %"].mean()) if available else np.nan
-        avg_1y = float(theme_df["1Y %"].mean()) if available else np.nan
-        breadth = float((theme_df["Long Trend"] == "🟢 Bullish").mean() * 100) if available and "Long Trend" in theme_df else np.nan
-        st.caption(f"Theme data review: {theme['last_reviewed']} | Curated data verified: {theme['verified']} | Scanner-linked stocks available: {available}/{len(all_theme_symbols)}")
-
-        k1, k2, k3, k4, k5 = st.columns(5)
-        k1.metric("Avg Momentum", f"{avg_mom:+.1f}" if np.isfinite(avg_mom) else "N/A")
-        k2.metric("Avg 1M Return", f"{avg_1m:+.1f}%" if np.isfinite(avg_1m) else "N/A")
-        k3.metric("Avg 1Y Return", f"{avg_1y:+.1f}%" if np.isfinite(avg_1y) else "N/A")
-        k4.metric("Breadth (>200DMA)", f"{breadth:.0f}%" if np.isfinite(breadth) else "N/A")
-        k5.metric("Stocks available", f"{available}/{len(all_theme_symbols)}")
-
-        st.markdown("### Theme performance and stock breadth")
-        if not theme_df.empty:
-            perf_cols = [c for c in ["Stock", "Sector", "Price", "1M %", "3M %", "6M %", "1Y %", "Momentum", "Trend", "Long Trend", "Vol"] if c in theme_df.columns]
-            perf = theme_df[perf_cols].sort_values("Momentum", ascending=False)
-            fig_perf = px.bar(perf, x="Stock", y="Momentum", color="Momentum", color_continuous_scale="RdYlGn", title="Scanner Momentum — theme stocks")
-            fig_perf.update_layout(template="plotly_dark")
-            st.plotly_chart(fig_perf, use_container_width=True)
-            st.dataframe(perf, hide_index=True, use_container_width=True)
-        else:
-            st.warning("No stocks from this theme are present in the current scanner results. Run the scanner first, or check NSE ticker coverage.")
-
-        st.markdown("### Global leaders")
-        global_df = pd.DataFrame(theme["global_universe"])
-        st.dataframe(global_df, hide_index=True, use_container_width=True)
-        if "market_cap_usd_bn" in global_df.columns:
-            fig_global = px.bar(global_df, x="name", y="market_cap_usd_bn", color="country", title="Curated global market-cap estimates (USD bn)")
-            fig_global.update_layout(template="plotly_dark", xaxis_title="Company", yaxis_title="Estimated market cap (USD bn)")
-            st.plotly_chart(fig_global, use_container_width=True)
-
-        st.markdown("### India direct and indirect plays")
-        c_direct, c_indirect = st.columns(2)
-        with c_direct:
-            st.markdown("**Direct exposure**")
-            direct_df = pd.DataFrame(theme["india_direct"])
-            st.dataframe(direct_df, hide_index=True, use_container_width=True)
-        with c_indirect:
-            st.markdown("**Indirect / value-chain exposure**")
-            indirect_df = pd.DataFrame(theme["india_indirect"])
-            st.dataframe(indirect_df, hide_index=True, use_container_width=True)
-
-        # RSI is computed only for scanner stocks with downloaded price history.
-        rsi_rows = []
-        price_data = st.session_state.get("p_data", {})
-        for sym in all_theme_symbols:
-            history = price_data.get(sym)
-            if history is None or len(history) < 20: continue
-            try:
-                rsi_value = float(ta.momentum.RSIIndicator(history["Close"].astype(float), window=14).rsi().iloc[-1])
-                stock_row = df[df["Stock"] == sym]
-                rsi_rows.append({"Stock": sym, "RSI 14": round(rsi_value, 1), "Momentum": float(stock_row["Momentum"].iloc[0]) if not stock_row.empty else np.nan})
-            except Exception: pass
-        if rsi_rows:
-            st.markdown("**Technical snapshot (available NSE stocks)**")
-            st.dataframe(pd.DataFrame(rsi_rows).sort_values("Momentum", ascending=False), hide_index=True, use_container_width=True)
-
-        st.markdown("### Policy KPIs and catalysts")
-        kpi_cols = st.columns(len(theme["policy_kpis"]))
-        for col, item in zip(kpi_cols, theme["policy_kpis"]):
-            col.metric(item["label"], item["value"])
-            col.caption(item["as_of"])
-        timeline_df = pd.DataFrame(theme["policy_timeline"])
-        st.dataframe(timeline_df, hide_index=True, use_container_width=True)
-
-        st.markdown("### Ecosystem map")
-        # Simple interactive node layout: central theme connected to direct and indirect names.
-        names_direct = [item["name"] for item in theme["india_direct"]]
-        names_indirect = [item["name"] for item in theme["india_indirect"]]
-        nodes = [(selected_theme, 0, 0, "Theme")] + [(n, -1, i - (len(names_direct)-1)/2, "Direct") for i, n in enumerate(names_direct)] + [(n, 1, i - (len(names_indirect)-1)/2, "Indirect") for i, n in enumerate(names_indirect)]
-        edge_x, edge_y = [], []
-        for n in nodes[1:]: edge_x += [0, n[1], None]; edge_y += [0, n[2], None]
-        fig_net = go.Figure()
-        fig_net.add_trace(go.Scatter(x=edge_x, y=edge_y, mode="lines", line=dict(color="gray", width=1), hoverinfo="skip", showlegend=False))
-        for group in ["Theme", "Direct", "Indirect"]:
-            subset = [n for n in nodes if n[3] == group]
-            fig_net.add_trace(go.Scatter(x=[n[1] for n in subset], y=[n[2] for n in subset], mode="markers+text", text=[n[0] for n in subset], textposition="middle right" if group != "Direct" else "middle left", name=group, marker=dict(size=22 if group == "Theme" else 14), hovertext=[n[0] for n in subset], hoverinfo="text"))
-        fig_net.update_layout(template="plotly_dark", height=420, title="Theme value-chain relationships", xaxis=dict(visible=False), yaxis=dict(visible=False), showlegend=True)
-        st.plotly_chart(fig_net, use_container_width=True)
-
-        st.markdown("### Correlation heatmap (scanner stocks)")
-        correlation_symbols = [sym for sym in all_theme_symbols if sym in price_data and len(price_data[sym]) > 30]
-        if len(correlation_symbols) >= 2:
-            returns_df = pd.DataFrame({sym: price_data[sym]["Close"].pct_change() for sym in correlation_symbols}).dropna()
-            if len(returns_df) >= 20:
-                fig_corr = px.imshow(returns_df.corr(), color_continuous_scale="RdBu", zmin=-1, zmax=1, title="Daily-return correlation")
-                fig_corr.update_layout(template="plotly_dark")
-                st.plotly_chart(fig_corr, use_container_width=True)
-            else: st.info("Not enough overlapping return history for correlation analysis.")
-        else: st.info("At least two theme stocks with downloaded price history are needed for the correlation heatmap.")
-
-        st.markdown("### Risks and monitoring")
-        risk_df = pd.DataFrame(theme["risks"])
-        if not risk_df.empty:
-            fig_risk = px.scatter(risk_df, x="likelihood", y="impact", color="category", hover_name="risk", text="risk", title="Risk likelihood vs impact (1–5)")
-            fig_risk.update_layout(template="plotly_dark", xaxis=dict(range=[0.5, 5.5], dtick=1, title="Likelihood"), yaxis=dict(range=[0.5, 5.5], dtick=1, title="Impact"))
-            st.plotly_chart(fig_risk, use_container_width=True)
-            st.dataframe(risk_df, hide_index=True, use_container_width=True)
-        st.dataframe(pd.DataFrame(theme["watchlist"]), hide_index=True, use_container_width=True)
-        st.markdown("### Source links")
-        for source_url in theme["source_urls"]:
-            st.markdown(f"- {source_url}")
+            only500 = st.checkbox("Only Nifty 500 / theme stocks", value=True)
+            d = deals_df[deals_df["Symbol"].isin(scan["Symbol"])] if only500 else deals_df
+            st.dataframe(d.sort_values(["Date", "Value Cr"], ascending=False), hide_index=True,
+                         width="stretch", height=520)
