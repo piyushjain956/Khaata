@@ -1,26 +1,26 @@
 {
-  "last_run": "16 Dec 2026, 12:42 PM IST",
-  "last_run_iso": "2026-12-16T12:42:54.675112+05:30",
-  "last_session": "2026-12-14",
+  "last_run": "17 Dec 2026, 03:53 AM IST",
+  "last_run_iso": "2026-12-17T03:53:30.188443+05:30",
+  "last_session": "2026-12-15",
   "status": {
     "universe": "ok (1s)",
-    "market indices & macro prices": "ok (1s)",
+    "market indices & macro prices": "ok (3s)",
     "stocks scanned": "502 of 504",
     "stocks missing": "BAGMANE, SPEL",
-    "stock prices & scan": "ok (25s)",
+    "stock prices & scan": "ok (34s)",
     "breadth history": "ok (0s)",
-    "backtest": "ok (7s)",
+    "backtest": "ok (9s)",
     "fundamentals (weekly)": "ok (0s)",
     "delivery days stored": "25",
-    "delivery % (NSE bhavcopy)": "ok (1s)",
-    "FII/DII flows": "ok (0s)",
+    "delivery % (NSE bhavcopy)": "ok (0s)",
+    "FII/DII flows": "ok (3s)",
     "index valuation & market A/D": "ok (0s)",
     "Nifty put/call ratio": "ok (1s)",
     "bulk & block deals": "ok (0s)",
     "board meetings (NSE results calendar)": "ok (0s)",
-    "recent result filings (NSE)": "ok (0s)",
+    "recent result filings (NSE)": "ok (1s)",
     "quarterly results": "ok (0s)",
     "FRED macro": "error: The read operation timed out",
-    "MOSPI CPI & IIP": "ok (4s)"
+    "MOSPI CPI & IIP": "error: HTTPSConnectionPool(host='api.mospi.gov.in', port=443): Max retries exceeded with url: /api/cpi/getCPIIndex?base_year=2012&series=Current&level=Group&state_code=99&group_code=0&sector_code=3&Format=JSON&limit=200 (Caused by ConnectTimeoutError(<HTTPSConnection(host='api.mospi.gov.in', port=44"
   }
 }
